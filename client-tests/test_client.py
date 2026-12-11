@@ -168,7 +168,7 @@ class CollectorTest(unittest.TestCase):
                 c.show_device_login_code()
         redirected.assert_not_called()
 
-    def test_enroll_retries_after_lost_reply_with_same_secret_without_prompt(self):
+    def test_existing_member_adds_device_without_name_prompt_and_can_retry(self):
         config = c.DATA_DIR / "device.json"
         pending = c.DATA_DIR / "enrollment.pending"
         args = SimpleNamespace(server="https://example.test/local/", history_days=7,
@@ -185,7 +185,7 @@ class CollectorTest(unittest.TestCase):
 
         with patch.object(c, "SETTINGS", config), patch.object(c, "post", side_effect=server), \
                 patch.dict(os.environ, {"CODEX_USAGE_PAIR_CODE": "", "CODEX_USAGE_DEVICE_NAME": "电脑甲"}), \
-                patch.object(c.getpass, "getpass", return_value="sample-invite") as prompt, \
+                patch.object(c.getpass, "getpass", return_value="sample-pair-code") as prompt, \
                 patch("builtins.input", side_effect=AssertionError("unexpected second prompt")):
             with self.assertRaises(OSError):
                 c.setup(args)
@@ -202,6 +202,38 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(stored["device_id"], 9)
         self.assertEqual(c.read_protected(stored["credential"]), messages[0]["enrollment_secret"])
         self.assertFalse(pending.exists())
+
+    def test_invitee_selects_name_and_retries_only_name_on_collision(self):
+        config = c.DATA_DIR / "device.json"
+        args = SimpleNamespace(server="https://example.test/", history_days=7,
+                               codex_home=self.folder.name, include_unscoped=False)
+        sent = []
+
+        def serve(req, timeout):
+            body = json.loads(req.data)
+            sent.append(body)
+            if "name" not in body or body["name"] == "占用":
+                status, reason = (409, "name_taken") if "name" in body else (422, "name_required")
+                message = io.BytesIO(json.dumps({"error_code":reason}).encode())
+                raise c.error.HTTPError(req.full_url, status, "", {}, message)
+            if len(sent) == 3:
+                raise c.error.URLError("lost reply for committed enrollment")
+            reply = {"token":body["enrollment_secret"], "device_id":8, "username":body["name"]}
+            return io.BytesIO(json.dumps(reply).encode())
+
+        with patch.object(c, "SETTINGS", config), patch.dict(os.environ, {"CODEX_USAGE_PAIR_CODE":""}), \
+                patch.object(c.request, "build_opener") as network, patch.object(c.getpass, "getpass", return_value="invite") as code, \
+                patch("builtins.input", side_effect=[" ", "占用", "  新昵称  "]) as name:
+            network.return_value.open.side_effect = serve
+            with self.assertRaises(c.error.URLError):
+                c.setup(args)
+            c.setup(args)
+        code.assert_called_once()
+        self.assertEqual(name.call_count, 3)
+        self.assertEqual([body.get("name") for body in sent], [None, "占用", "新昵称", "新昵称"])
+        self.assertEqual({body["code"] for body in sent}, {"invite"})
+        self.assertEqual(len({body["enrollment_secret"] for body in sent}), 1)
+        self.assertEqual(json.loads(config.read_text("utf-8"))["device_id"], 8)
 
     def test_invalid_invite_allows_new_code_on_next_attempt(self):
         args = SimpleNamespace(server="https://example.test/", history_days=7,

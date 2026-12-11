@@ -232,9 +232,9 @@ class UsageServiceTest(unittest.TestCase):
 
     def test_invite_enrolls_once_and_recovers_interrupted_response(self):
         browser = server.app.test_client()
-        code = self.admin.post('/api/invites',json={'name':'小马'}).json['code']
+        code = self.admin.post('/api/invites',json={}).json['code']
         secret = secrets.token_urlsafe(32)
-        body = dict(code=code,name='admin',device_name='书房',enrollment_secret=secret)
+        body = dict(code=code,name='小马',device_name='书房',enrollment_secret=secret)
         def enroll(_):
             return server.app.test_client().post('/api/enroll-device',json=body).json
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -243,6 +243,8 @@ class UsageServiceTest(unittest.TestCase):
         self.assertEqual(first['username'],'小马')
         self.assertEqual(first['token'],secret)
         self.assertEqual(self.sync(first).status_code,200)
+        retry_body={k:v for k,v in body.items() if k!='name'}
+        self.assertEqual(browser.post('/api/enroll-device',json=retry_body).json,first)
         self.assertEqual(browser.post('/api/enroll-device',json=dict(body,enrollment_secret=secrets.token_urlsafe(32))).status_code,400)
         self.assertEqual(self.admin.post('/api/revoke',json={'device_id':first['device_id']}).status_code,200)
         self.assertEqual(browser.post('/api/enroll-device',json=body).status_code,400)
@@ -253,16 +255,41 @@ class UsageServiceTest(unittest.TestCase):
             return self.admin.post('/api/invites',json=options).json['code']
         def enroll(code, **fields):
             return browser.post('/api/enroll-device',json=dict(code=code,device_name='电脑',**fields))
-        code = new_code()
-        first = enroll(code,name='GUEST').json
-        self.assertNotEqual(first['username'].lower(),'guest')
+        code = new_code(name='管理员旧版表单代填')
+        for fields, status, reason in [
+            ({},422,'name_required'), ({'name':'  '},422,'name_required'),
+            ({'name':'太'*65},422,'name_invalid'), ({'name':'内\n部换行'},422,'name_invalid'),
+            ({'name':' GUEST '},409,'name_taken')]:
+            result=enroll(code,**fields)
+            self.assertEqual((result.status_code,result.json['error_code']),(status,reason))
+        invalid=enroll('invalid',name='guest')
+        self.assertEqual(invalid.status_code,400)
+        self.assertNotIn('error_code',invalid.json)
+        with server.app.app_context():
+            self.assertIsNone(server.db().execute('SELECT member_name FROM codes WHERE hash=?',
+                              (server.digest(code),)).fetchone()[0])
+        self.assertEqual(enroll(code,name='  我自己选的  ').json['username'],'我自己选的')
         self.assertEqual(enroll(code).status_code,400)
-        self.assertTrue(enroll(new_code()).json['username'])
         pair = self.user.post('/api/pair-codes',json={}).json['code']
-        self.assertEqual(enroll(pair,name='admin').json['username'],'guest')
-        code = new_code(name='新朋友')
-        registration=browser.post('/api/register',json=dict(code=code,name='Other'))
-        self.assertEqual(registration.json['user']['name'],'新朋友')
+        self.assertEqual(enroll(pair).json['username'],'guest')
+        other = self.user.post('/api/pair-codes',json={}).json['code']
+        self.assertEqual(enroll(other,name='代替成员').json['username'],'guest')
+
+    def test_legacy_named_invite_uses_member_chosen_name(self):
+        browser=server.app.test_client()
+        for route in ('register','enroll-device'):
+            code=self.admin.post('/api/invites',json={}).json['code']
+            with server.app.app_context(),server.db():
+                server.db().execute('UPDATE codes SET member_name=? WHERE hash=?',
+                                    ('以前预填的名字',server.digest(code)))
+            body=dict(code=code,device_name='电脑')
+            def submit(**fields):
+                return browser.post('/api/'+route,json=dict(body,**fields))
+            self.assertEqual(submit().json['error_code'],'name_required')
+            self.assertEqual(submit(name='guest').json['error_code'],'name_taken')
+            response=submit(name='  自选-'+route+' ').json
+            actual=response['user']['name'] if route=='register' else response['username']
+            self.assertEqual(actual,'自选-'+route)
 
     def test_legacy_invite_device_and_pair_survive_migration(self):
         filename=os.path.join(self.tmp.name,'older.sqlite')
@@ -292,9 +319,9 @@ class UsageServiceTest(unittest.TestCase):
             self.assertIsNotNone(browser.post('/api/pair',json={'code':'pair','name':'home'}).json['token'])
 
     def test_parallel_invite_consumption_creates_one_user_and_device(self):
-        code=self.admin.post('/api/invites',json={'name':'新成员'}).json['code']
+        code=self.admin.post('/api/invites',json={}).json['code']
         def enroll(device):
-            return server.app.test_client().post('/api/enroll-device',json=dict(code=code,device_name=device)).status_code
+            return server.app.test_client().post('/api/enroll-device',json=dict(code=code,name='新成员',device_name=device)).status_code
         with ThreadPoolExecutor(max_workers=2) as pool:
             statuses=list(pool.map(enroll,('电脑一','电脑二')))
         self.assertEqual(sorted(statuses),[200,400])
@@ -302,6 +329,19 @@ class UsageServiceTest(unittest.TestCase):
             count=server.db().execute('''SELECT COUNT(*) FROM devices d JOIN users u ON u.id=d.user_id
                                       WHERE u.name=?''',('新成员',)).fetchone()[0]
             self.assertEqual(count,1)
+
+    def test_two_invites_racing_for_one_name_can_retry(self):
+        codes=[self.admin.post('/api/invites',json={}).json['code'] for _ in range(2)]
+        def enroll(code):
+            response=server.app.test_client().post('/api/enroll-device',json=dict(code=code,name='同名',device_name='pc'))
+            return code,response
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts=list(pool.map(enroll,codes))
+        self.assertEqual(sorted(response.status_code for _,response in attempts),[200,409])
+        code,failed=next((c,r) for c,r in attempts if r.status_code==409)
+        self.assertEqual(failed.json['error_code'],'name_taken')
+        self.assertEqual(server.app.test_client().post('/api/enroll-device',
+                         json=dict(code=code,name='我的另一个昵称',device_name='pc')).json['username'],'我的另一个昵称')
 
     def test_browser_request_only_completes_in_requesting_browser_once(self):
         one,two = server.app.test_client(),server.app.test_client()

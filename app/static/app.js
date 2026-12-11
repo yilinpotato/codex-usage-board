@@ -63,7 +63,7 @@ function renderLogin(message='') {
   root.innerHTML='<section class="signin"><h1>设备登录</h1><p>在已绑定的电脑上，双击桌面「Codex 额度看板」即可打开。</p>'+
     '<div class="browser-login"><h2>在当前浏览器登录</h2><p class="sub">复制请求后，双击这台电脑桌面的「确认看板登录」。</p>'+
     '<button class="btn primary" data-action="start-browser">复制登录请求</button><p class="error" role="alert" id="login-error">'+esc(message)+'</p></div>'+
-    '<details class="login-help"><summary>收到成员邀请码了？</summary><p>在 Windows 电脑上下载并解压采集器，双击「安装同步.cmd」，输入一次邀请码即可加入。</p><a class="btn" href="'+clientZip+'" download>'+icon('download')+'下载 Windows 采集器</a></details>'+
+    '<details class="login-help"><summary>收到成员邀请码了？</summary><p>在 Windows 电脑上解压采集器，双击「安装同步.cmd」，输入邀请码，再写下你想在看板上显示的名字。</p><a class="btn" href="'+clientZip+'" download>'+icon('download')+'下载 Windows 采集器</a></details>'+
     '<details class="login-help"><summary>使用旧版设备登录码</summary><form class="form" id="device-code"><label>设备登录码<input name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" placeholder="XXXX-XXXX-XXXX"></label><p class="sub">双击桌面「Codex 看板登录码」获取，2 分钟内有效。</p><p class="error" role="alert"></p><button class="btn">在此浏览器登录</button></form></details></section>';
 }
 async function copyWithFallback(text,field) {
@@ -282,16 +282,15 @@ function dialogHtml(title,body) {
   modal.setAttribute('aria-labelledby','dialogTitle');
   if(!modal.open)modal.showModal();
 }
-function showCode(code,kind,name) {
+function showCode(code,kind) {
   const pair=kind==='pair';
-  const displayName=pair?state.user.name:name;
   const download=new URL(clientZip,location.href).href;
-  const shared=(pair?'添加一台电脑至「':'邀请你以「')+displayName+(pair?'」。':'」加入 Codex 额度看板。')+'\nWindows 采集器：'+download+
-    '\n下载并解压，双击「安装同步.cmd」，输入'+(pair?'配对码':'邀请码')+'：'+code+'\n'+(pair?'20 分钟':'24 小时')+'内有效。';
-  dialogHtml(pair?'添加我的电脑':'成员邀请码','<p class="sub">'+(pair?'在另一台电脑解压采集器，双击「安装同步.cmd」并输入配对码。':'发给 '+esc(name)+'。对方在安装时输入一次邀请码，即可加入并开始同步。')+'</p>'+
+  const shared=pair?code:'邀请你加入 Codex 额度看板。\nWindows 采集器：'+download+
+    '\n下载并解压，双击「安装同步.cmd」，输入邀请码，再填写你想在看板上显示的名字。\n邀请码：'+code+'\n24 小时内有效。';
+  dialogHtml(pair?'添加我的电脑':'成员邀请码','<p class="sub">'+(pair?'在另一台电脑解压采集器，双击「安装同步.cmd」并输入配对码。':'把邀请信息发给新成员。对方在自己的电脑上输入邀请码、选好名字，就会开始同步。')+'</p>'+
     '<div class="code">'+esc(code)+'</div><p class="sub">'+(pair?'20 分钟':'24 小时')+'内有效，可用一次。</p>'+
     '<textarea id="invite-text" class="copy-fallback" aria-label="邀请信息" readonly hidden>'+esc(shared)+'</textarea>'+
-    '<div class="actionrow"><button data-action="copy-code" data-kind="'+kind+'" class="btn primary">'+(pair?'复制配对码':'复制邀请信息')+'</button></div><p id="invite-status" class="sub" role="status"></p>');
+    '<div class="actionrow"><button data-action="copy-code" class="btn primary">'+(pair?'复制配对码':'复制邀请信息')+'</button></div><p id="invite-status" class="sub" role="status"></p>');
 }
 function editLimits(id) {
   const m=state.data.members.find(x=>String(x.id)===String(id));
@@ -319,12 +318,10 @@ document.addEventListener('click',async e=>{
       try {localStorage.setItem(noticeKey,btn.dataset.stamp);} catch {}
       render();
     }
-    if(act==='invite')dialogHtml('邀请新成员','<form class="form invite-form" id="new-invite"><label>成员名称<input name="name" maxlength="64" required autocomplete="off"></label><p class="error" role="alert"></p><button class="btn primary">生成邀请码</button></form>');
-    if(act==='pair'){const res=await api('pair-codes',{});showCode(res.code,act);}
+    if(act==='invite'||act==='pair'){const res=await api(act==='invite'?'invites':'pair-codes',{});showCode(res.code,act);}
     if(act==='copy-code'){
       const field=el('invite-text');
-      const value=btn.dataset.kind==='pair'?el('dialogInner').querySelector('.code').textContent:field.value;
-      const copied=await copyWithFallback(value,field);
+      const copied=await copyWithFallback(field.value,field);
       el('invite-status').textContent=copied?'已复制。':'请按 Ctrl+C 复制选中的内容。';
     }
     if(act==='revoke'){
@@ -338,7 +335,7 @@ document.addEventListener('click',async e=>{
   } catch(error){toast(error.message||'操作失败，请稍后重试');} finally{btn.disabled=false;}
 });
 document.addEventListener('submit',async e=>{
-  const form=e.target;if(!['new-invite','limits','device-code'].includes(form.id))return;e.preventDefault();
+  const form=e.target;if(!['limits','device-code'].includes(form.id))return;e.preventDefault();
   const submit=form.querySelector('button'),err=form.querySelector('.error');
   if(submit.disabled)return;
   submit.disabled=true;err.textContent='';
@@ -351,11 +348,6 @@ document.addEventListener('submit',async e=>{
       state.user=(await api('device-login',{code})).user;
       if(!state.user)throw new Error('登录未成功，请重新获取设备登录码。');
       await refresh();
-    } else if(form.id==='new-invite'){
-      const name=fields.name.trim();
-      if(!name)throw new Error('请输入成员名称。');
-      const res=await api('invites',{name});
-      showCode(res.code,'invite',name);
     } else {
       const number=v=>v.trim()===''?null:Number(v);
       await api('limits',{user_id:Number(form.dataset.id),limit:number(fields.limit)});

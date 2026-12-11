@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -95,7 +96,11 @@ def initialize():
 def now():
     return int(time.time())
 
-def fail(status, message):
+def fail(status, message, error_code=None):
+    if error_code:
+        response = jsonify(error=message,error_code=error_code)
+        response.status_code = status
+        abort(response)
     abort(status, description=message)
 
 def body():
@@ -349,19 +354,18 @@ def logout():
     response.delete_cookie(COOKIE, **cookie_opts())
     return response
 
-def store_code(kind, uid, ttl, member_name=None):
+def store_code(kind, uid, ttl):
     code = secrets.token_urlsafe(18)
     ends = now()+ttl
     db().execute('DELETE FROM codes WHERE expires<=?', (now(),))
-    db().execute('INSERT INTO codes(hash,kind,user_id,expires,member_name) VALUES (?,?,?,?,?)',
-                 (digest(code),kind,uid,ends,member_name))
+    db().execute('INSERT INTO codes(hash,kind,user_id,expires) VALUES (?,?,?,?)',
+                 (digest(code),kind,uid,ends))
     return code, ends
 
 def new_code(kind, ttl):
-    data = body()
-    name = label(data) if kind=='invite' and 'name' in data else None
+    body()
     with db():
-        code, ends = store_code(kind,g.user['id'],ttl,name)
+        code, ends = store_code(kind,g.user['id'],ttl)
     return jsonify(code=code,expires=ends)
 
 @app.post('/api/invites')
@@ -376,27 +380,36 @@ def pair_code():
 
 def spend_code(hashed, kinds):
     """Read and consume a code inside the caller's write transaction."""
-    row = db().execute('SELECT user_id,kind,member_name FROM codes WHERE hash=? AND expires>?',
+    row = db().execute('SELECT user_id,kind FROM codes WHERE hash=? AND expires>?',
                        (hashed,now())).fetchone()
     if not row or row['kind'] not in kinds:
         fail(400, '代码无效、已使用或已过期')
     db().execute('DELETE FROM codes WHERE hash=?',(hashed,))
     return row
 
+def create_new_member(data):
+    """The caller has consumed a valid invite in the same transaction. Errors roll it back."""
+    name = data.get('name')
+    if isinstance(name,str):
+        name = name.strip()
+    if name is None or name == '':
+        fail(422,'请填写你的昵称','name_required')
+    if not isinstance(name,str) or len(name)>64 or any(unicodedata.category(c) in ('Cc','Cs') for c in name):
+        fail(422,'昵称可填写 1 至 64 个字符，请勿使用控制字符','name_invalid')
+    created = db().execute("INSERT INTO users(name,password) VALUES (?,'') ON CONFLICT(name) DO NOTHING",(name,))
+    if not created.rowcount:
+        fail(409,'这个昵称已经有人使用，请换一个','name_taken')
+    return created.lastrowid, name
+
 @app.post('/api/register')
 def register():
     data = body()
     throttle('register')
-    name = label(data)
     code = digest(string(data,'code',128).strip())
     with db():
         db().execute('BEGIN IMMEDIATE')
-        invite = spend_code(code,('invite',))
-        name = invite['member_name'] or name
-        try:
-            uid = db().execute("INSERT INTO users(name,password) VALUES (?,'')",(name,)).lastrowid
-        except sqlite3.IntegrityError:
-            fail(409, '用户名已存在')
+        spend_code(code,('invite',))
+        uid, _ = create_new_member(data)
         return issue_session(uid)
 
 @app.post('/api/pair')
@@ -412,26 +425,12 @@ def pair():
                            (uid,name,digest(token))).lastrowid
     return jsonify(token=token,device_id=did)
 
-def create_new_member(base):
-    # Multiple people can have the same OS account name. Each invite creates a separate identity.
-    name = base
-    suffix = 1
-    while True:
-        cur = db().execute("INSERT INTO users(name,password) VALUES (?,'') ON CONFLICT(name) DO NOTHING",
-                           (name,))
-        if cur.rowcount:
-            return cur.lastrowid, name
-        suffix += 1
-        tail = '-' + str(suffix)
-        name = base[:64-len(tail)] + tail
-
 @app.post('/api/enroll-device')
 def enroll_device():
     data = body()
     throttle('enroll-device')
     code = digest(string(data,'code',128).strip())
     device_name = label(data,'device_name')
-    suggestion = label(data) if 'name' in data else None
     token = data.get('enrollment_secret')
     if 'enrollment_secret' in data and (not isinstance(token,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{43}',token)):
         fail(400,'设备绑定密钥无效')
@@ -447,8 +446,7 @@ def enroll_device():
             return jsonify(token=token,device_id=previous['id'],username=previous['name'])
         invite = spend_code(code,('invite','pair'))
         if invite['kind']=='invite':
-            base = invite['member_name'] or suggestion or '成员-' + secrets.token_hex(2)
-            uid, name = create_new_member(base)
+            uid, name = create_new_member(data)
         else:
             uid = invite['user_id']
             name = db().execute('SELECT name FROM users WHERE id=?',(uid,)).fetchone()['name']

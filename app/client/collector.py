@@ -77,8 +77,9 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 
 class ServerError(RuntimeError):
-    def __init__(self, status, route):
+    def __init__(self, status, route, error_code=None):
         self.status = status
+        self.error_code = error_code
         if route == "api/enroll-device" and status in (400, 403, 404, 409, 410, 422):
             message = "无法使用这个邀请码或配对码，请核对后重试。"
         elif route == "api/browser-approve" and status in (400, 403, 404, 409, 410, 422):
@@ -100,11 +101,20 @@ def post(settings, route, body):
         with request.build_opener(NoRedirect()).open(req, timeout=35) as response:
             return json.load(response)
     except error.HTTPError as exc:
-        if exc.code == 401 and route in ("api/device-login-code", "api/browser-approve"):
-            raise RuntimeError("设备绑定已失效。请在看板中确认设备状态后重新配对。") from None
-        if exc.code == 409 and route == "api/sync":
-            raise RuntimeError("Shared-account mismatch. Select the same Codex account as other members and check device binding.") from None
-        raise ServerError(exc.code, route) from None
+        with exc:
+            if exc.code == 401 and route in ("api/device-login-code", "api/browser-approve"):
+                raise RuntimeError("设备绑定已失效。请在看板中确认设备状态后重新配对。") from None
+            if exc.code == 409 and route == "api/sync":
+                raise RuntimeError("Shared-account mismatch. Select the same Codex account as other members and check device binding.") from None
+            enrollment_error = None
+            if route == "api/enroll-device" and exc.code in (409, 422):
+                try:
+                    details = json.loads(exc.read(4096))
+                    if isinstance(details, dict):
+                        enrollment_error = details.get("error_code")
+                except ValueError:
+                    pass
+            raise ServerError(exc.code, route, enrollment_error) from None
 
 
 def launch_dashboard_url(url):
@@ -280,6 +290,14 @@ def save_json(path, data):
     tmp.replace(path)
 
 
+def ask_member_name():
+    while True:
+        name = input("你希望大家在看板上怎么称呼你？ ").strip()
+        if 1 <= len(name) <= 64 and all(ord(char) >= 32 for char in name):
+            return name
+        print("请填写 1 到 64 个字的昵称。")
+
+
 def setup(args):
     if SETTINGS.exists():
         raise ValueError("这台电脑已经绑定。")
@@ -314,12 +332,23 @@ def setup(args):
                     "account": account_hash(home, since), "include_unscoped": args.include_unscoped}
         body = {"code": code, "device_name": device, "enrollment_secret": secrets.token_urlsafe(32)}
         save_json(pending_file, protect(json.dumps({"settings": settings, "body": body})))
-    try:
-        result = post(settings, "api/enroll-device", body)
-    except ServerError as exc:
-        if exc.status in (400, 401, 403, 409, 410, 422):
-            pending_file.unlink(missing_ok=True)
-        raise
+    while True:
+        try:
+            result = post(settings, "api/enroll-device", body)
+            break
+        except ServerError as exc:
+            if exc.error_code in ("name_required", "name_taken", "name_invalid"):
+                if exc.error_code == "name_taken":
+                    print("这个昵称已经有人用了，换一个试试。")
+                elif exc.error_code == "name_invalid":
+                    print("请换一个 1 到 64 个字的昵称。")
+                body["name"] = ask_member_name()
+                # Keep the selected name, invite and secret together across a lost reply.
+                save_json(pending_file, protect(json.dumps({"settings": settings, "body": body})))
+                continue
+            if exc.status in (400, 401, 403, 409, 410, 422):
+                pending_file.unlink(missing_ok=True)
+            raise
     if not secrets.compare_digest(result["token"], body["enrollment_secret"]):
         raise RuntimeError("服务器返回的绑定信息与本机请求不符。")
     settings["credential"] = protect(result["token"])
