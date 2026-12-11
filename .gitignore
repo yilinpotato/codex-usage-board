@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.sqlite*
+*.db*
+*.log
+*.zip
+.env
+*.pem
+*.key
+device.json
+server-url.txt
+app/downloads/
