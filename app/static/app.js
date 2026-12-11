@@ -63,7 +63,7 @@ function renderLogin(message='') {
   root.innerHTML='<section class="signin"><h1>设备登录</h1><p>在已绑定的电脑上，双击桌面「Codex 额度看板」即可打开。</p>'+
     '<div class="browser-login"><h2>在当前浏览器登录</h2><p class="sub">复制请求后，双击这台电脑桌面的「确认看板登录」。</p>'+
     '<button class="btn primary" data-action="start-browser">复制登录请求</button><p class="error" role="alert" id="login-error">'+esc(message)+'</p></div>'+
-    '<details class="login-help"><summary>收到成员邀请码了？</summary><p>在装有 Python 3.10 或更高版本的 Windows 电脑上，解压采集器，双击「安装同步.cmd」，输入一次邀请码即可加入。</p><a class="btn" href="'+clientZip+'" download>'+icon('download')+'下载 Windows 采集器</a></details>'+
+    '<details class="login-help"><summary>收到成员邀请码了？</summary><p>在 Windows 电脑上下载并解压采集器，双击「安装同步.cmd」，输入一次邀请码即可加入。</p><a class="btn" href="'+clientZip+'" download>'+icon('download')+'下载 Windows 采集器</a></details>'+
     '<details class="login-help"><summary>使用旧版设备登录码</summary><form class="form" id="device-code"><label>设备登录码<input name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" placeholder="XXXX-XXXX-XXXX"></label><p class="sub">双击桌面「Codex 看板登录码」获取，2 分钟内有效。</p><p class="error" role="alert"></p><button class="btn">在此浏览器登录</button></form></details></section>';
 }
 async function copyWithFallback(text,field) {
@@ -287,7 +287,7 @@ function showCode(code,kind,name) {
   const displayName=pair?state.user.name:name;
   const download=new URL(clientZip,location.href).href;
   const shared=(pair?'添加一台电脑至「':'邀请你以「')+displayName+(pair?'」。':'」加入 Codex 额度看板。')+'\nWindows 采集器：'+download+
-    '\n电脑需装有 Python 3.10 或更高版本。下载并解压，双击「安装同步.cmd」，输入'+(pair?'配对码':'邀请码')+'：'+code+'\n'+(pair?'20 分钟':'24 小时')+'内有效。';
+    '\n下载并解压，双击「安装同步.cmd」，输入'+(pair?'配对码':'邀请码')+'：'+code+'\n'+(pair?'20 分钟':'24 小时')+'内有效。';
   dialogHtml(pair?'添加我的电脑':'成员邀请码','<p class="sub">'+(pair?'在另一台电脑解压采集器，双击「安装同步.cmd」并输入配对码。':'发给 '+esc(name)+'。对方在安装时输入一次邀请码，即可加入并开始同步。')+'</p>'+
     '<div class="code">'+esc(code)+'</div><p class="sub">'+(pair?'20 分钟':'24 小时')+'内有效，可用一次。</p>'+
     '<textarea id="invite-text" class="copy-fallback" aria-label="邀请信息" readonly hidden>'+esc(shared)+'</textarea>'+

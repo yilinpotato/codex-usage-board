@@ -16,25 +16,115 @@ if (-not $bound -and -not $Server) {
     if (-not $Server) { throw '安装包缺少看板地址。' }
 }
 New-Item -Type Directory -Force $installDir | Out-Null
-$basePython = $null
-if (Get-Command py -ErrorAction SilentlyContinue) {
-    $basePython = (& py -3 -c "import sys; print(sys.executable) if sys.version_info >= (3,10) else None")
+function Test-CollectorRuntime([string]$RuntimeRoot) {
+    $exe = Join-Path $RuntimeRoot 'Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $RuntimeRoot 'Scripts\pythonw.exe') -PathType Leaf)) {
+        return $false
+    }
+    $probe = 'import sys,ctypes,hashlib,sqlite3,ssl; assert sys.version_info >= (3,10); __import__("compression.zstd" if sys.version_info >= (3,14) else "zstandard")'
+    # Pass the code on stdin: Windows PowerShell 5.1 strips quotes inside native arguments.
+    try {
+        $probe | & $exe -I - 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
 }
-if (-not $basePython -and (Get-Command python -ErrorAction SilentlyContinue)) {
-    $basePython = (& python -c "import sys; print(sys.executable) if sys.version_info >= (3,10) else None")
+
+function Find-CollectorPython {
+    foreach ($item in @('py.exe','python.exe')) {
+        $cmd = Get-Command $item -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd -or $cmd.Source -match '\\Microsoft\\WindowsApps\\') { continue }
+        $arguments = if ($item -eq 'py.exe') { @('-3','-I','-') } else { @('-I','-') }
+        try {
+            $exe = 'import sys,venv; assert sys.version_info >= (3,10); print(sys.executable)' | & $cmd.Source @arguments 2>$null
+            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { return $exe }
+        } catch { continue }
+    }
 }
-if (-not $basePython) { throw '请先安装 Python 3.10 或更新版本（推荐 3.14），然后再运行安装同步。' }
+
+function Install-EmbeddedRuntime([string]$Stage) {
+    # Release hashes: https://www.python.org/downloads/release/python-31411/
+    $version = '3.14.11'
+    $hashes = @{
+        amd64 = '52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964'
+        win32 = 'f1543601436a99754e06c366269424551fe78fd204a17d08b159ff6e64ac0128'
+        arm64 = 'e3468b4af2bec7dd6390a271f347213b1a18658b0bf33a9d2b73554a2fba536e'
+    }
+    $native = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $arch = switch ($native) {
+        'AMD64' { 'amd64' }
+        'x86'   { 'win32' }
+        'ARM64' { 'arm64' }
+        default { throw "不支持此 Windows 处理器架构 ($native)。" }
+    }
+    $url = "https://www.python.org/ftp/python/$version/python-$version-embed-$arch.zip"
+    $archive = Join-Path $Stage 'python.zip'
+    Write-Host "正在从 python.org 下载本机专用运行环境（Python $version）……"
+    $ProgressPreference = 'SilentlyContinue'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -UseBasicParsing -Uri $url -MaximumRedirection 0 -TimeoutSec 90 -OutFile $archive
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hashes[$arch]) {
+        throw '运行环境的 SHA-256 校验未通过，请重新运行安装。'
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, (Join-Path $Stage 'Scripts'))
+    Remove-Item -LiteralPath $archive
+}
+
+function Initialize-CollectorRuntime([string]$InstallDir) {
+    $installRoot = [IO.Path]::GetFullPath($InstallDir)
+    $venv = Join-Path $installRoot 'venv'
+    $lock = [IO.File]::Open((Join-Path $installRoot 'runtime.lock'),'OpenOrCreate','ReadWrite','None')
+    $stage = $null
+    try {
+        if (Test-CollectorRuntime $venv) { return }
+        $stage = Join-Path $installRoot ('runtime-stage-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -Type Directory -Path $stage
+        $base = Find-CollectorPython
+        if ($base) {
+            try {
+                & $base -I -m venv $stage | Out-Host
+                if ($LASTEXITCODE -eq 0) {
+                    $candidate = Join-Path $stage 'Scripts\python.exe'
+                    if (-not (Test-CollectorRuntime $stage)) {
+                        & $candidate -I -m pip install --disable-pip-version-check --timeout 10 --retries 1 --only-binary=:all: 'zstandard>=0.23,<1' | Out-Host
+                    }
+                }
+            } catch { Write-Verbose '本机 Python 未能建立完整运行环境。' }
+        }
+        if (-not (Test-CollectorRuntime $stage)) {
+            # Only remove a disposable stage this invocation created directly under InstallDir.
+            if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)) -ne $installRoot) { throw '临时目录无效。' }
+            Remove-Item -LiteralPath $stage -Recurse -Force
+            $null = New-Item -Type Directory -Path $stage
+            Install-EmbeddedRuntime $stage
+            if (-not (Test-CollectorRuntime $stage)) { throw '本机运行环境自检失败，请重新运行安装。' }
+        }
+        $prior = $null
+        if (Test-Path -LiteralPath $venv) {
+            # An existing broken environment may still contain user files. Keep it for recovery.
+            $prior = Join-Path $installRoot ('venv-prior-' + [guid]::NewGuid().ToString('N'))
+            if ([IO.Path]::GetDirectoryName($venv) -ne $installRoot -or [IO.Path]::GetDirectoryName($prior) -ne $installRoot) { throw '运行环境目录无效。' }
+            Move-Item -LiteralPath $venv -Destination $prior
+        }
+        try {
+            if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)) -ne $installRoot -or [IO.Path]::GetDirectoryName($venv) -ne $installRoot) { throw '运行环境目录无效。' }
+            Move-Item -LiteralPath $stage -Destination $venv
+        } catch {
+            if ($prior -and -not (Test-Path -LiteralPath $venv)) { Move-Item -LiteralPath $prior -Destination $venv }
+            throw
+        }
+    } finally {
+        if ($stage -and [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)) -eq $installRoot -and (Test-Path -LiteralPath $stage)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+        $lock.Dispose()
+    }
+}
+
+Initialize-CollectorRuntime $installDir
 $venv = Join-Path $installDir 'venv'
 $python = Join-Path $venv 'Scripts/python.exe'
-if (-not (Test-Path -LiteralPath $python)) {
-    & $basePython -m venv $venv
-    if ($LASTEXITCODE) { throw 'Could not create a Python environment.' }
-}
-$needsZstd = & $python -c 'import sys; print(int(sys.version_info < (3,14)))'
-if ($needsZstd -eq '1') {
-    & $python -m pip install --disable-pip-version-check --only-binary=:all: 'zstandard>=0.23,<1'
-    if ($LASTEXITCODE) { throw 'Could not install Zstandard support; check your network and retry.' }
-}
 $collector = Join-Path $installDir 'collector.py'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'collector.py') -Destination $collector -Force
 if (-not $bound) {
