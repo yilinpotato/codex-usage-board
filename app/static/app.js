@@ -51,7 +51,32 @@ function signedOut() {
   state.sessionId++;state.user=null;state.data=null;state.pinnedMember=null;state.page='overview';
   modal.close();el('account').replaceChildren();renderLogin();
 }
-const clientZip='./downloads/codex-usage-client.zip';
+const clients=[
+  {os:'Windows',zip:'./downloads/codex-usage-client.zip',installer:'安装同步.cmd'},
+  {os:'macOS',zip:'./downloads/codex-usage-macos.zip',installer:'安装同步.command'},
+];
+const platform=navigator.platform||'';
+function loginHelp() {
+  if(/^Mac/.test(platform) && navigator.maxTouchPoints<2)return {
+    open:'在已绑定的 Mac 上，打开「~/Applications/Codex 额度看板」里的「启动看板.command」。',
+    confirm:'打开「~/Applications/Codex 额度看板」里的「确认看板登录.command」',
+    code:'打开「显示登录码.command」',copy:'请按 ⌘C 复制选中的内容。',
+  };
+  if(/^Win/.test(platform))return {
+    open:'在已绑定的电脑上，双击桌面「Codex 额度看板」即可打开。',
+    confirm:'双击这台电脑桌面的「确认看板登录」',
+    code:'双击桌面「Codex 看板登录码」',copy:'请按 Ctrl+C 复制选中的内容。',
+  };
+  return {
+    open:'在已绑定的电脑上打开看板。Windows 用桌面「Codex 额度看板」，Mac 用「启动看板.command」。',
+    confirm:'在已绑定的电脑上运行「确认看板登录」，Mac 请打开「确认看板登录.command」',
+    code:'在电脑上打开「Codex 看板登录码」或 Mac 的「显示登录码.command」',copy:'请手动复制选中的内容。',
+  };
+}
+const help=loginHelp();
+function downloadLinks() {
+  return clients.map(({os,zip})=>'<a class="btn" href="'+zip+'" download>'+icon('download')+'下载 '+os+' 采集器</a>').join('');
+}
 let browserLogin=null;
 function cancelBrowserLogin() {
   clearTimeout(browserLogin?.timer);
@@ -60,11 +85,11 @@ function cancelBrowserLogin() {
 function renderLogin(message='') {
   cancelBrowserLogin();
   el('nav').replaceChildren();
-  root.innerHTML='<section class="signin"><h1>设备登录</h1><p>在已绑定的电脑上，双击桌面「Codex 额度看板」即可打开。</p>'+
-    '<div class="browser-login"><h2>在当前浏览器登录</h2><p class="sub">复制请求后，双击这台电脑桌面的「确认看板登录」。</p>'+
+  root.innerHTML='<section class="signin"><h1>设备登录</h1><p>'+help.open+'</p>'+
+    '<div class="browser-login"><h2>在当前浏览器登录</h2><p class="sub">复制请求后，'+help.confirm+'。</p>'+
     '<button class="btn primary" data-action="start-browser">复制登录请求</button><p class="error" role="alert" id="login-error">'+esc(message)+'</p></div>'+
-    '<details class="login-help"><summary>收到成员邀请码了？</summary><p>在 Windows 电脑上解压采集器，双击「安装同步.cmd」，输入邀请码，再写下你想在看板上显示的名字。</p><a class="btn" href="'+clientZip+'" download>'+icon('download')+'下载 Windows 采集器</a></details>'+
-    '<details class="login-help"><summary>使用旧版设备登录码</summary><form class="form" id="device-code"><label>设备登录码<input name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" placeholder="XXXX-XXXX-XXXX"></label><p class="sub">双击桌面「Codex 看板登录码」获取，2 分钟内有效。</p><p class="error" role="alert"></p><button class="btn">在此浏览器登录</button></form></details></section>';
+    '<details class="login-help"><summary>收到成员邀请码了？</summary><p>解压采集器，Windows 双击「安装同步.cmd」，Mac 双击「安装同步.command」。按提示输入邀请码、填写看板昵称。</p><div class="actionrow">'+downloadLinks()+'</div></details>'+
+    '<details class="login-help"><summary>使用旧版设备登录码</summary><form class="form" id="device-code"><label>设备登录码<input name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" placeholder="XXXX-XXXX-XXXX"></label><p class="sub">'+help.code+'获取，2 分钟内有效。</p><p class="error" role="alert"></p><button class="btn">在此浏览器登录</button></form></details></section>';
 }
 async function copyWithFallback(text,field) {
   try {
@@ -82,7 +107,7 @@ async function copyWithFallback(text,field) {
 async function copyBrowserRequest(flow) {
   const copied=await copyWithFallback(flow.message,el('request-text'));
   if(browserLogin===flow)
-    el('copy-status').textContent=copied?'请求已复制。':'请按 Ctrl+C 复制选中的登录请求。';
+    el('copy-status').textContent=copied?'请求已复制。':help.copy;
 }
 async function startBrowserLogin() {
   const generation=state.sessionId;
@@ -95,7 +120,7 @@ async function startBrowserLogin() {
   };
   cancelBrowserLogin();
   browserLogin=flow;
-  root.innerHTML='<section class="signin"><h1>等待设备确认</h1><p>双击桌面「确认看板登录」，核对两边显示的数字，确认后这里会自动打开。</p>'+
+  root.innerHTML='<section class="signin"><h1>等待设备确认</h1><p>'+help.confirm+'，核对两边显示的数字，确认后这里会自动打开。</p>'+
     '<p class="compare-number" aria-label="核对数字">'+esc(reply.compare)+'</p><p class="sub" id="copy-status" role="status"></p>'+
     '<textarea id="request-text" class="copy-fallback" aria-label="登录请求" readonly hidden></textarea>'+
     '<div class="actionrow"><button class="btn" data-action="recopy-request">重新复制请求</button><button class="textbtn" data-action="cancel-browser">返回</button></div>'+
@@ -267,7 +292,7 @@ function devices() {
   }).join('');
   return '<section class="devicecard"><h2>接入电脑</h2><p class="sub">每台电脑每 15 分钟同步一次。</p><div class="actionrow">'+
     (admin?'<button class="btn primary" data-action="invite">邀请新成员</button>':'')+'<button class="btn" data-action="pair">'+icon('pair')+'添加我的电脑</button>'+
-    '<a class="btn" href="'+clientZip+'" download>'+icon('download')+'下载 Windows 采集器</a></div></section>'+
+    downloadLinks()+'</div></section>'+
     '<div class="sectionhead"><h2>成员设备</h2></div>'+groups;
 }
 function render() {
@@ -291,10 +316,10 @@ function dialogHtml(title,body) {
 }
 function showCode(code,kind) {
   const pair=kind==='pair';
-  const download=new URL(clientZip,location.href).href;
-  const shared=pair?code:'邀请你加入 Codex 额度看板。\nWindows 采集器：'+download+
-    '\n下载并解压，双击「安装同步.cmd」，输入邀请码，再填写你想在看板上显示的名字。\n邀请码：'+code+'\n24 小时内有效。';
-  dialogHtml(pair?'添加我的电脑':'成员邀请码','<p class="sub">'+(pair?'在另一台电脑解压采集器，双击「安装同步.cmd」并输入配对码。':'把邀请信息发给新成员。对方在自己的电脑上输入邀请码、选好名字，就会开始同步。')+'</p>'+
+  const downloads=clients.map(({os,installer,zip})=>os+' 采集器（'+installer+'） '+new URL(zip,location.href).href).join('\n');
+  const shared=pair?code:'邀请你加入 Codex 额度看板。\n'+downloads+
+    '\n下载并解压，打开对应的安装程序，输入邀请码，再填写你想在看板上显示的名字。\n邀请码：'+code+'\n24 小时内有效。';
+  dialogHtml(pair?'添加我的电脑':'成员邀请码','<p class="sub">'+(pair?'在另一台电脑解压采集器，运行「安装同步」并输入配对码。':'把邀请信息发给新成员。对方在自己的电脑上输入邀请码、选好名字，就会开始同步。')+'</p>'+
     '<div class="code">'+esc(code)+'</div><p class="sub">'+(pair?'20 分钟':'24 小时')+'内有效，可用一次。</p>'+
     '<textarea id="invite-text" class="copy-fallback" aria-label="邀请信息" readonly hidden>'+esc(shared)+'</textarea>'+
     '<div class="actionrow"><button data-action="copy-code" class="btn primary">'+(pair?'复制配对码':'复制邀请信息')+'</button></div><p id="invite-status" class="sub" role="status"></p>');
@@ -323,7 +348,7 @@ document.addEventListener('click',async e=>{
     if(act==='copy-code'){
       const field=el('invite-text');
       const copied=await copyWithFallback(field.value,field);
-      el('invite-status').textContent=copied?'已复制。':'请按 Ctrl+C 复制选中的内容。';
+      el('invite-status').textContent=copied?'已复制。':help.copy;
     }
     if(act==='revoke'){
       const owner=state.data.members.find(m=>m.devices.some(d=>String(d.id)===id));

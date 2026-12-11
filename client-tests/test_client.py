@@ -10,6 +10,7 @@ from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/client"))
 import collector as c
+native_mac_keychain = c.mac_keychain
 
 
 def row(kind, time, payload):
@@ -23,6 +24,8 @@ class CollectorTest(unittest.TestCase):
         saved_dir = c.DATA_DIR
         c.DATA_DIR = Path(self.folder.name)
         self.addCleanup(setattr,c,"DATA_DIR",saved_dir)
+        if sys.platform == "darwin":
+            self.mock_keychain()
         self.db = c.database()
         self.addCleanup(self.db.close)
         self.path = c.DATA_DIR/"sample.jsonl"
@@ -33,6 +36,20 @@ class CollectorTest(unittest.TestCase):
         self.limits = {"limit_id":"codex","primary":{"used_percent":5,"window_minutes":10080,"resets_at":self.t+1000}}
         self.modern = row("token_usage_record",self.t,{"response_id":"request-secret","thread_id":"one","usage": self.n})
         self.legacy = row("event_msg", self.t+2, {"type":"token_count","rate_limits":self.limits,"info":{"last_token_usage":self.n,"total_token_usage":self.n}})
+
+    def mock_keychain(self):
+        values = {}
+        def access(purpose, action, value=None):
+            if action == "write":
+                values[purpose] = value
+            elif action == "read":
+                return values[purpose]
+            elif action == "delete":
+                values.pop(purpose, None)
+        fake = patch.object(c, "mac_keychain", side_effect=access)
+        fake.start()
+        self.addCleanup(fake.stop)
+        return values
     def scan(self,p=None):
         with self.db:c.scan_file(self.db,p or self.path,self.settings)
     def counts(self):
@@ -200,7 +217,7 @@ class CollectorTest(unittest.TestCase):
         self.assertRegex(messages[0]["enrollment_secret"], r"^[A-Za-z0-9_-]{43}$")
         stored = json.loads(config.read_text("utf-8"))
         self.assertEqual(stored["device_id"], 9)
-        self.assertEqual(c.read_protected(stored["credential"]), messages[0]["enrollment_secret"])
+        self.assertEqual(c.read_protected(stored["credential"], server=stored["server"]), messages[0]["enrollment_secret"])
         self.assertFalse(pending.exists())
 
     def test_invitee_selects_name_and_retries_only_name_on_collision(self):
@@ -244,6 +261,111 @@ class CollectorTest(unittest.TestCase):
             with self.assertRaises(c.ServerError):
                 c.setup(args)
         self.assertFalse((c.DATA_DIR / "enrollment.pending").exists())
+
+    def test_mac_pending_enrollment_origin_and_cleanup(self):
+        config, pending = c.DATA_DIR / "device.json", c.DATA_DIR / "enrollment.pending"
+        url = "https://example.test/local/"
+        args = SimpleNamespace(server=url, history_days=7, codex_home=self.folder.name, include_unscoped=False)
+        vault = self.mock_keychain()
+        replies = []
+        def serve(settings, route, body):
+            replies.append(body.copy())
+            if len(replies) == 1:
+                raise OSError("connection lost")
+            return {"token":body["enrollment_secret"], "username":"演示", "device_id":1}
+        with patch.object(c, "SETTINGS", config), patch.object(c.sys, "platform", "darwin"), \
+                patch.dict(os.environ, {"CODEX_USAGE_PAIR_CODE":"synthetic-code"}), patch.object(c, "post", side_effect=serve):
+            with self.assertRaises(OSError):
+                c.setup(args)
+            self.assertEqual(json.loads(pending.read_text()), c.KEYCHAIN_MARKER)
+            self.assertIn("synthetic-code", vault["pending"])
+            c.setup(args)
+            self.assertEqual(replies[0], replies[1])
+            saved = json.loads(config.read_text())
+            self.assertEqual(saved["credential"], c.KEYCHAIN_MARKER)
+            self.assertEqual(set(vault), {"credential"})
+            with self.assertRaisesRegex(RuntimeError, "地址"):
+                c.read_protected(saved["credential"], server="https://different.test/")
+            self.assertEqual(c.read_protected(saved["credential"], server=url), replies[0]["enrollment_secret"])
+            c.forget_local()
+            self.assertFalse(config.exists())
+            self.assertFalse(vault)
+
+    def test_mac_legacy_token_migrated_before_sync_and_saved_on_keychain_failure(self):
+        config, url = c.DATA_DIR / "device.json", "https://example.test/"
+        original = {"server":url, "home":str(c.DATA_DIR), "since":self.t,
+                    "credential":c.base64.b64encode(b"historical-test-token").decode(), "device_id":7}
+        config.write_text(json.dumps(original))
+        self.mock_keychain()
+        with patch.object(c, "SETTINGS", config), patch.object(c.sys, "platform", "darwin"), \
+                patch.object(c, "post", return_value={"ok":True}) as post:
+            with patch.object(c, "mac_keychain", side_effect=RuntimeError("keychain locked")):
+                with self.assertRaisesRegex(RuntimeError, "locked"):
+                    c.run_sync()
+            self.assertEqual(json.loads(config.read_text()), original)
+            post.assert_not_called()
+            c.run_sync()
+            saved = json.loads(config.read_text())
+            self.assertEqual(saved["device_id"], 7)
+            self.assertEqual(saved["credential"], c.KEYCHAIN_MARKER)
+            self.assertEqual(c.read_protected(saved["credential"], server=url), "historical-test-token")
+
+    def test_mac_open_and_confirmation_keep_tickets_out_of_process_arguments(self):
+        url = "https://example.test/local/#device-login=test-one-use-ticket"
+        with patch.object(c.sys, "platform", "darwin"), patch.object(c.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout="true\n")
+            self.assertTrue(c.launch_dashboard_url(url))
+            run.return_value = SimpleNamespace(returncode=0, stdout="false\n")
+            self.assertFalse(c.confirm_login("匹配 012345"))
+        for action in run.call_args_list:
+            self.assertEqual(action.args[0], ["/usr/bin/osascript", "-l", "JavaScript", "-"])
+        self.assertIn(url, run.call_args_list[0].kwargs["input"])
+        self.assertIn("012345", run.call_args_list[1].kwargs["input"])
+
+    def test_mac_approval_ignores_wrong_origin_and_cancel(self):
+        config = c.DATA_DIR / "device.json"
+        settings = {"server":"https://example.test/local/", "credential":c.KEYCHAIN_MARKER}
+        config.write_text(json.dumps(settings))
+        payload = {"type":"codex-usage-login", "server":settings["server"],
+                   "challenge":"a"*43, "compare":"005133"}
+        with patch.object(c, "SETTINGS", config), patch.object(c.sys, "platform", "darwin"), \
+                patch.object(c, "clipboard_text") as clip, patch.object(c, "confirm_login") as confirm, \
+                patch.object(c, "post", return_value={"ok":True}) as post:
+            clip.return_value = json.dumps(dict(payload, server="https://elsewhere.test/"))
+            with self.assertRaises(ValueError):
+                c.approve_browser()
+            confirm.assert_not_called()
+            clip.return_value = json.dumps(payload)
+            confirm.return_value = False
+            c.approve_browser()
+            post.assert_not_called()
+            confirm.return_value = True
+            c.approve_browser()
+            self.assertIn("005133", confirm.call_args.args[0])
+            post.assert_called_once_with(settings, "api/browser-approve", {"challenge":"a"*43, "compare":"005133"})
+
+    def test_mac_clipboard_reader_is_read_only_and_rejects_large_content(self):
+        with patch.object(c.sys, "platform", "darwin"), patch.object(c.subprocess, "Popen") as launch:
+            process = launch.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = io.BytesIO("看板".encode())
+            self.assertEqual(c.clipboard_text(), "看板")
+            self.assertEqual(launch.call_args.args[0], ["/usr/bin/pbpaste", "-Prefer", "txt"])
+            process.stdout = io.BytesIO(b"x" * 16400)
+            self.assertEqual(c.clipboard_text(), "")
+            process.kill.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.getenv("CODEX_TEST_MAC_KEYCHAIN") == "1",
+                         "optional macOS integration with temporary Keychain items")
+    def test_mac_native_keychain_roundtrip(self):
+        # The temporary profile path gives this test its own account identifier.
+        try:
+            native_mac_keychain("credential", "write", "synthetic")
+            self.assertEqual(native_mac_keychain("credential", "read"), "synthetic")
+            native_mac_keychain("credential", "write", "replacement")
+            self.assertEqual(native_mac_keychain("credential", "read"), "replacement")
+        finally:
+            native_mac_keychain("credential", "delete")
 
     @unittest.skipUnless(os.name == "nt", "Windows desktop confirmation")
     def test_only_confirmed_matching_clipboard_request_can_approve(self):

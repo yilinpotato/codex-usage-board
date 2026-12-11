@@ -10,7 +10,7 @@ cd codex-usage-board
 sudo python3 deploy/install.py --host board.example.com --admin-name '管理员'
 ```
 
-脚本安装依赖、启动服务，用 Nginx 和 Let's Encrypt 配好 HTTPS，再校验网页接口和下载包。首次成功时，终端会打印管理员的设备邀请码。打开 `https://board.example.com/codex-usage/`，下载并解压 Windows 采集器，双击 **安装同步.cmd**，输入这个码。邀请码有效期为 24 小时，请私下保存。
+脚本安装依赖、启动服务，用 Nginx 和 Let's Encrypt 配好 HTTPS，再校验网页接口和两个平台的下载包。首次成功时，终端会打印管理员的设备邀请码。打开 `https://board.example.com/codex-usage/`，下载并解压对应系统的采集器。Windows 运行 **安装同步.cmd**，Mac 运行 **安装同步.command**，然后输入这个码。邀请码有效期为 24 小时，请私下保存。
 
 ## 已有 HTTPS 网站
 
@@ -36,7 +36,7 @@ sudo python3 deploy/install.py --host board.example.com --existing-proxy --admin
 
 拉取新版后，按原参数再运行安装命令。成员、设备和历史记录保存在 `/var/lib/codex-usage-board/stats.sqlite`。服务状态可用 `systemctl status codex-usage-board` 查看。
 
-如果服务器已经运行旧版 `codex-usage.service`，请先用 `systemctl cat codex-usage` 确认原程序目录、虚拟环境及 `TOKEN_DB`。备份原程序和 SQLite 数据库，在数据库副本上用新版 `server.py init` 验证迁移。将新版 `app/server.py`、`app/attribution.py` 和 `app/static/` 放回原程序目录，再用 `python3 deploy/package_client.py https://board.example.com/codex-usage/ --out 原程序目录/downloads/codex-usage-client.zip` 生成下载包。沿用原服务和数据库，重启后检查 `/codex-usage/api/me` 和安装包，并用原来的设备登录确认成员还在。
+如果服务器已经运行旧版 `codex-usage.service`，请先用 `systemctl cat codex-usage` 确认原程序目录、虚拟环境及 `TOKEN_DB`。备份原程序和 SQLite 数据库，在数据库副本上用新版 `server.py init` 验证迁移。将新版 `app/server.py`、`app/attribution.py` 和 `app/static/` 放回原程序目录，再用 `python3 deploy/package_client.py https://board.example.com/codex-usage/ --out-dir 原程序目录/downloads` 生成 Windows 与 macOS 下载包。沿用原服务和数据库，重启后检查 `/codex-usage/api/me` 和两个安装包，并用原来的设备登录确认成员还在。
 
 管理员更换电脑且旧设备无法登录时，可以在服务器上重新领取设备邀请码。将「管理员」替换为原成员名称。
 

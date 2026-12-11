@@ -7,10 +7,10 @@
 ## 邀请一位成员
 
 1. 管理员点击 **设备接入 → 邀请新成员**，复制邀请信息发给对方。
-2. 对方在使用 Codex 的 Windows 电脑上解压采集器，双击 **安装同步.cmd**，输入邀请码，再填自己希望在看板上显示的名字。如果名字已有人使用，换个名字即可。没有合适的 Python 时，安装程序会联网准备自己的运行环境。
+2. 对方在使用 Codex 的电脑上下载对应的采集器并解压。Windows 打开 **安装同步.cmd**，Mac 打开 **安装同步.command**。输入邀请码，再填自己希望在看板上显示的名字。
 3. 安装程序创建成员、绑定这台电脑并立即同步。以后每 15 分钟自动同步。想再加一台电脑，在自己看板的 **设备接入** 里生成配对码即可。
 
-平时双击桌面上的 **Codex 额度看板** 就能打开。想在 Codex 内置浏览器看，点网页的 **复制登录请求**，再双击桌面的 **确认看板登录**。两边显示的六位数字相同时点「是」，原网页就会登录并记住这台设备。
+平时在 Windows 桌面打开 **Codex 额度看板**，在 Mac 打开 **启动看板.command**。想在 Codex 内置浏览器看，点网页的 **复制登录请求**，再打开本机的 **确认看板登录**。核对两边的六位数字并确认，原网页就会登录。
 
 ## 数字怎么看
 
@@ -23,9 +23,9 @@
 
 准备一台 Debian 12+ 或 Ubuntu 22.04+ 服务器，以及已经解析到它的域名。把下面这段发给能 SSH 到服务器的 Codex，替换其中两处占位内容。
 
-> 把 https://github.com/yilinpotato/codex-usage-board 部署到服务器「SSH 别名」，域名是「域名」。按 deploy/README.md 操作。已有看板就备份并升级原实例，保留成员和设备绑定。已有网站请沿用 HTTPS，只接入 /codex-usage/。完成后验证网页和 Windows 安装包，把访问链接发我。首次部署时，再私下给我管理员设备邀请码。
+> 把 https://github.com/yilinpotato/codex-usage-board 部署到服务器「SSH 别名」，域名是「域名」。按 deploy/README.md 操作。已有看板就备份并升级原实例，保留成员和设备绑定。已有网站请沿用 HTTPS，只接入 /codex-usage/。完成后验证网页、Windows 和 macOS 下载包，把访问链接发我。首次部署时，再私下给我管理员设备邀请码。
 
-从源码部署的命令、已有反代的配置和备份方式见[部署说明](deploy/README.md)。Windows 安装选项以及 macOS、Linux 的手动同步方式见[采集器说明](app/client/使用说明.md)。
+配置反向代理和备份见[部署说明](deploy/README.md)。设备安装与停用见 [Mac 使用说明](app/client/macos/使用说明.md) 和 [Windows、Linux 使用说明](app/client/使用说明.md)。
 
 ## 参考
 
@@ -33,5 +33,6 @@
 - 额度进度、更新和重置时间的呈现参考 [CodexBar](https://github.com/steipete/CodexBar)。
 - 集中管理成员和额度的思路参考 [Sub2API](https://github.com/Wei-Shaw/sub2api)。
 - 会话记录和 `account/rateLimits/read` 来自 [OpenAI Codex](https://github.com/openai/codex)。
+- Mac 缺少合适的 Python 时，安装程序按芯片下载并校验 [Astral 的独立 Python 运行时](https://github.com/astral-sh/python-build-standalone)。
 
 采集器、分摊计算和网页在本仓库实现。安装时无需搭建上述三个参考项目。代码采用 [MIT 许可](LICENSE)。

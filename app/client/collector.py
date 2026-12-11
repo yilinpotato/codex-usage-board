@@ -24,14 +24,17 @@ import webbrowser
 from contextlib import contextmanager
 from ctypes import wintypes
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib import error, parse, request
 
-DATA_DIR = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local/share") / "CodexUsageSync"
+DATA_DIR = (Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" and os.getenv("LOCALAPPDATA")
+            else Path.home() / ".local/share") / "CodexUsageSync"
 SETTINGS = DATA_DIR / "device.json"
 DEFAULT_HOME = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
 WINDOWS = (300, 10080)
 LOG = logging.getLogger("sync")
+KEYCHAIN_MARKER = "macos-keychain:v1"
 MODEL_SLUG = re.compile(
     r"(?:gpt-(?:[0-9]+(?:\.[0-9]+)*o?|oss)|o[0-9]+|codex)"
     r"(?:-(?:astra|sol|luna|terra|mini|nano|codex|max|spark|pro|preview|turbo|chat|latest|auto|review))*"
@@ -71,6 +74,83 @@ def dpapi(value, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
 
 
+@lru_cache(maxsize=1)
+def mac_frameworks():
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    ptr, index = ctypes.c_void_p, ctypes.c_long
+    status = ctypes.c_int32
+    functions = (
+        (cf.CFRelease, None, [ptr]),
+        (cf.CFDictionaryCreateMutable, ptr, [ptr, index, ptr, ptr]),
+        (cf.CFDictionarySetValue, None, [ptr, ptr, ptr]),
+        (cf.CFStringCreateWithCString, ptr, [ptr, ctypes.c_char_p, ctypes.c_uint32]),
+        (cf.CFDataCreate, ptr, [ptr, ctypes.c_char_p, index]),
+        (cf.CFDataGetLength, index, [ptr]),
+        (cf.CFDataGetBytePtr, ptr, [ptr]),
+        (sec.SecItemAdd, status, [ptr, ctypes.POINTER(ptr)]),
+        (sec.SecItemUpdate, status, [ptr, ptr]),
+        (sec.SecItemCopyMatching, status, [ptr, ctypes.POINTER(ptr)]),
+        (sec.SecItemDelete, status, [ptr]),
+    )
+    for function, result, arguments in functions:
+        function.restype, function.argtypes = result, arguments
+    return cf, sec
+
+
+def mac_keychain(purpose, action, value=None):
+    """Read or write our two generic-password items using Apple's Security framework."""
+    cf, sec = mac_frameworks()
+    ptr = ctypes.c_void_p
+    service = b"CodexUsageSync"
+    account = (digest(str(DATA_DIR.resolve())) + ":" + purpose).encode("ascii")
+    with contextlib.ExitStack() as refs:
+        def own(ref):
+            if not ref:
+                raise MemoryError("无法读取钥匙串。")
+            refs.callback(cf.CFRelease, ref)
+            return ref
+
+        def field(dictionary, name, item):
+            cf.CFDictionarySetValue(dictionary, ptr.in_dll(sec, name), item)
+
+        def dictionary():
+            keys = ctypes.byref(ctypes.c_byte.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"))
+            values = ctypes.byref(ctypes.c_byte.in_dll(cf, "kCFTypeDictionaryValueCallBacks"))
+            return own(cf.CFDictionaryCreateMutable(None, 0, keys, values))
+
+        query = dictionary()
+        field(query, "kSecClass", ptr.in_dll(sec, "kSecClassGenericPassword"))
+        for key, text in (("kSecAttrService", service), ("kSecAttrAccount", account)):
+            field(query, key, own(cf.CFStringCreateWithCString(None, text, 0x08000100)))  # UTF-8
+        if action == "read":
+            field(query, "kSecReturnData", ptr.in_dll(cf, "kCFBooleanTrue"))
+            result = ptr()
+            status = sec.SecItemCopyMatching(query, ctypes.byref(result))
+            if status == 0:
+                own(result)
+                return ctypes.string_at(cf.CFDataGetBytePtr(result), cf.CFDataGetLength(result)).decode("utf-8")
+        elif action == "write":
+            data = value.encode("utf-8")
+            secret = own(cf.CFDataCreate(None, data, len(data)))
+            update = dictionary()
+            field(update, "kSecValueData", secret)
+            status = sec.SecItemUpdate(query, update)
+            if status == -25300:  # errSecItemNotFound
+                field(query, "kSecValueData", secret)
+                status = sec.SecItemAdd(query, None)
+        elif action == "delete":
+            status = sec.SecItemDelete(query)
+            if status == -25300:
+                return
+        else:
+            raise ValueError("未知钥匙串操作。")
+        if status == -25300:
+            raise RuntimeError("找不到这台 Mac 的钥匙串凭据，请重新绑定设备。")
+        if status:
+            raise RuntimeError(f"无法访问 macOS 登录钥匙串（{status}），请解锁后重试。")
+
+
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -92,10 +172,7 @@ class ServerError(RuntimeError):
 def post(settings, route, body):
     headers = {"Content-Type": "application/json", "User-Agent": "CodexUsageSync/1"}
     if "credential" in settings:
-        token = base64.b64decode(settings["credential"])
-        if os.name == "nt":
-            token = dpapi(token, decrypt=True)
-        headers["Authorization"] = "Bearer " + token.decode()
+        headers["Authorization"] = "Bearer " + read_protected(settings["credential"], server=settings["server"])
     req = request.Request(settings["server"] + route, json.dumps(body, separators=(",", ":")).encode(), headers)
     try:
         with request.build_opener(NoRedirect()).open(req, timeout=35) as response:
@@ -117,7 +194,21 @@ def post(settings, route, body):
             raise ServerError(exc.code, route, enrollment_error) from None
 
 
+def mac_script(source):
+    # The URL/confirmation details go over stdin, never in the process list.
+    result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-"],
+                            input=source, encoding="utf-8", stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=125)
+    if result.returncode:
+        raise RuntimeError("macOS 无法打开看板操作窗口，请在当前登录的桌面重试。")
+    return result.stdout.strip() == "true"
+
+
 def launch_dashboard_url(url):
+    if sys.platform == "darwin":
+        return mac_script("ObjC.import('AppKit');\n"
+                          f"const url = $.NSURL.URLWithString({json.dumps(url)});\n"
+                          "Boolean($.NSWorkspace.sharedWorkspace.openURL(url));")
     if os.name == "nt":
         # Ask Windows which executable owns HTTPS. ShellExecute can hang on the
         # registered Edge DDE/activation path even when an Edge window is open.
@@ -177,6 +268,19 @@ def open_dashboard():
 
 
 def clipboard_text():
+    if sys.platform == "darwin":
+        with subprocess.Popen(["/usr/bin/pbpaste", "-Prefer", "txt"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="en_US.UTF-8")) as proc:
+            timer = threading.Timer(5, proc.kill)
+            timer.start()
+            try:
+                data = proc.stdout.read(16385)
+                if len(data) > 16384:
+                    proc.kill()
+                    return ""
+                return data.decode("utf-8", errors="replace") if proc.wait() == 0 else ""
+            finally:
+                timer.cancel()
     user = ctypes.WinDLL("user32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     user.GetClipboardData.argtypes = [wintypes.UINT]
@@ -205,13 +309,21 @@ def clipboard_text():
 
 
 def confirm_login(message):
+    if sys.platform == "darwin":
+        return mac_script("const app = Application.currentApplication(); app.includeStandardAdditions = true;\n"
+                          "function approve() { try {\n"
+                          f"const reply = app.displayDialog({json.dumps(message)}, "
+                          "{withTitle:'确认看板登录',buttons:['取消','确认登录'],defaultButton:'取消',"
+                          "cancelButton:'取消',givingUpAfter:120});\n"
+                          "return !reply.gaveUp && reply.buttonReturned === '确认登录';\n"
+                          "} catch(e) { if(e.errorNumber === -128) return false; throw e; } }\napprove();")
     # MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2. Enter defaults to cancel.
     return ctypes.windll.user32.MessageBoxW(None, message, "确认看板登录", 0x124) == 6
 
 
 def approve_browser():
     settings, target = bound_device()
-    if os.name != "nt":
+    if os.name != "nt" and sys.platform != "darwin":
         raise RuntimeError("当前系统请使用 open 或 login-code 登录看板。")
     try:
         payload = json.loads(clipboard_text())
@@ -219,13 +331,14 @@ def approve_browser():
         payload = None
     if (not isinstance(payload, dict) or payload.get("type") != "codex-usage-login"
             or payload.get("server") != target.geturl()
-            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", str(payload.get("challenge")))
+            or not isinstance(payload.get("challenge"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", payload["challenge"])
             or not isinstance(payload.get("compare"), str)
             or not re.fullmatch(r"[0-9]{6}", payload["compare"])):
         raise ValueError("请先到已绑定的看板点击「复制登录请求」，再打开此快捷方式。")
     comparison = payload["compare"]
     if not confirm_login(f"{target.geturl()}\n\n网页也显示 {comparison} 吗？\n"
-                         "请选择「是」，让显示相同数字的浏览器以本机成员身份登录。"):
+                         "数字一致时再确认，让这个浏览器以本机成员身份登录。"):
         return
     approval = {"challenge": payload["challenge"], "compare": comparison}
     if not post(settings, "api/browser-approve", approval).get("ok"):
@@ -271,14 +384,39 @@ def account_hash(home, since):
     return None
 
 
-def protect(value):
+def protect(value, purpose="credential", server=None):
+    if sys.platform == "darwin":
+        if not server:
+            raise ValueError("钥匙串绑定需要看板地址。")
+        mac_keychain(purpose, "write", json.dumps({"server":server,"value":value}, separators=(",",":")))
+        return KEYCHAIN_MARKER
     data = value.encode("utf-8")
     return base64.b64encode(dpapi(data) if os.name == "nt" else data).decode("ascii")
 
 
-def read_protected(value):
+def read_protected(value, purpose="credential", server=None):
+    if value == KEYCHAIN_MARKER:
+        if sys.platform != "darwin":
+            raise RuntimeError("请在原来的 Mac 上读取此设备配置。")
+        saved = json.loads(mac_keychain(purpose, "read"))
+        if not server or saved["server"] != server:
+            raise RuntimeError("看板地址与钥匙串中的绑定不一致，请核对原看板地址。")
+        return saved["value"]
     data = base64.b64decode(value)
-    return (dpapi(data, decrypt=True) if os.name == "nt" else data).decode("utf-8")
+    # Older macOS versions kept the base64-encoded value in a mode-0600 file.
+    return (dpapi(data, decrypt=True) if os.name == "nt" and sys.platform != "darwin" else data).decode("utf-8")
+
+
+def clear_pending(path):
+    if sys.platform == "darwin":
+        mac_keychain("pending", "delete")
+    path.unlink(missing_ok=True)
+
+
+def forget_local():
+    clear_pending(SETTINGS.with_name("enrollment.pending"))
+    mac_keychain("credential", "delete")
+    SETTINGS.unlink(missing_ok=True)
 
 
 def save_json(path, data):
@@ -318,10 +456,13 @@ def setup(args):
     if pending_file.exists():
         # If the server already committed but the response was lost, retry with
         # exactly the same code and secret to recover the same device.
-        saved = json.loads(read_protected(json.loads(pending_file.read_text("utf-8"))))
+        pending = json.loads(pending_file.read_text("utf-8"))
+        saved = json.loads(read_protected(pending, "pending", url))
         settings, body = saved["settings"], saved["body"]
         if settings["server"] != url:
             raise ValueError("上次安装尚未完成，请先用原看板地址重试。")
+        if sys.platform == "darwin" and pending != KEYCHAIN_MARKER:
+            save_json(pending_file, protect(json.dumps(saved), "pending", url))
     else:
         code = (os.getenv("CODEX_USAGE_PAIR_CODE") or getpass.getpass("邀请码（已有成员可用配对码）: ")).strip()
         if not code:
@@ -331,7 +472,7 @@ def setup(args):
         settings = {"server": url, "home": str(home), "since": since,
                     "account": account_hash(home, since), "include_unscoped": args.include_unscoped}
         body = {"code": code, "device_name": device, "enrollment_secret": secrets.token_urlsafe(32)}
-        save_json(pending_file, protect(json.dumps({"settings": settings, "body": body})))
+        save_json(pending_file, protect(json.dumps({"settings": settings, "body": body}), "pending", url))
     while True:
         try:
             result = post(settings, "api/enroll-device", body)
@@ -344,17 +485,17 @@ def setup(args):
                     print("请换一个 1 到 64 个字的昵称。")
                 body["name"] = ask_member_name()
                 # Keep the selected name, invite and secret together across a lost reply.
-                save_json(pending_file, protect(json.dumps({"settings": settings, "body": body})))
+                save_json(pending_file, protect(json.dumps({"settings": settings, "body": body}), "pending", url))
                 continue
             if exc.status in (400, 401, 403, 409, 410, 422):
-                pending_file.unlink(missing_ok=True)
+                clear_pending(pending_file)
             raise
     if not secrets.compare_digest(result["token"], body["enrollment_secret"]):
         raise RuntimeError("服务器返回的绑定信息与本机请求不符。")
-    settings["credential"] = protect(result["token"])
+    settings["credential"] = protect(result["token"], server=url)
     settings["device_id"] = result["device_id"]
     save_json(SETTINGS, settings)
-    pending_file.unlink(missing_ok=True)
+    clear_pending(pending_file)
     print(f"已绑定到 {result['username']}。")
 
 
@@ -530,7 +671,9 @@ def codex_executable():
                 return str(bundled)
     else:
         for candidate in (Path("/Applications/Codex.app/Contents/Resources/codex"),
-                          Path.home() / ".local/bin/codex", Path("/opt/homebrew/bin/codex")):
+                          Path.home() / "Applications/Codex.app/Contents/Resources/codex",
+                          Path.home() / ".local/bin/codex", Path("/opt/homebrew/bin/codex"),
+                          Path("/usr/local/bin/codex")):
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
     return None
@@ -674,7 +817,14 @@ def fetch_live(settings):
 
 
 def run_sync():
-    settings = json.loads(SETTINGS.read_text("utf-8"))
+    settings, _ = bound_device()
+    if sys.platform == "darwin":
+        if settings["credential"] != KEYCHAIN_MARKER:
+            settings["credential"] = protect(read_protected(settings["credential"]), server=settings["server"])
+            save_json(SETTINGS, settings)
+        pending_file = SETTINGS.with_name("enrollment.pending")
+        if pending_file.exists():
+            clear_pending(pending_file)
     home = Path(settings["home"])
     if not home.is_dir():
         raise ValueError("Configured Codex home does not exist.")
@@ -682,11 +832,8 @@ def run_sync():
         identity = account_hash(home, settings["since"])
         if identity:
             settings["account"] = identity
-            tmp = SETTINGS.with_suffix(".new")
-            with os.fdopen(os.open(tmp, os.O_TRUNC | os.O_CREAT | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
-                json.dump(settings,f)
-            tmp.replace(SETTINGS)
-    with database() as db:
+            save_json(SETTINGS, settings)
+    with contextlib.closing(database()) as db:
         for path in files(home, settings["since"]):
             try:
                 with db:
@@ -743,6 +890,8 @@ def main():
     sub.add_parser("sync")
     sub.add_parser("open", help="Open the dashboard using this paired device.")
     sub.add_parser("approve", help="Confirm a browser sign-in copied on this computer.")
+    if sys.platform == "darwin":
+        sub.add_parser("forget-local", help="Remove this Mac's local binding and keychain credentials.")
     sub.add_parser("login-code", help="Show a one-time sign-in code in this terminal.")
     args = parser.parse_args()
     DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -763,6 +912,8 @@ def main():
         with single_instance():
             if args.action == "pair":
                 setup(args)
+            elif args.action == "forget-local":
+                forget_local()
             else:
                 run_sync()
     except Exception as exc:
