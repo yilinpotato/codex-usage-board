@@ -71,7 +71,8 @@ def ca_bundle():
 
 def agent_config():
     return {"Label": LABEL, "ProgramArguments": ["/bin/bash", str(ROOT / "run.sh"), "sync"],
-            "StartInterval": 900, "RunAtLoad": True, "ProcessType": "Background"}
+            "EnvironmentVariables": {"HOME": str(HOME)}, "StartInterval": 900,
+            "RunAtLoad": True, "ProcessType": "Background"}
 
 
 def launchctl(*args, check=False):
