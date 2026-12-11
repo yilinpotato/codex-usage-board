@@ -473,23 +473,7 @@ def revoke():
 @app.post('/api/limits')
 @private(admin=True)
 def limits():
-    data = body()
-    uid = integer(data,'user_id',1,2**31-1)
-    if 'limit' in data:
-        limit = None if data['limit'] is None else percentage(data,'limit')
-        values = (limit,limit)
-    else:
-        # Previously deployed clients submitted separate thresholds.
-        values = []
-        for key in ('short_limit','weekly_limit'):
-            if key not in data:
-                fail(400,'缺少字段：limit')
-            values.append(None if data[key] is None else percentage(data,key))
-    with db():
-        cur = db().execute('UPDATE users SET short_limit=?,weekly_limit=? WHERE id=?',(*values,uid))
-        if not cur.rowcount:
-            fail(404,'成员不存在')
-    return jsonify(ok=True)
+    fail(409,'约定上限由已加入的成员平分，成员人数变化时会自动调整','limits_read_only')
 
 @app.post('/api/sync')
 def sync():
@@ -658,8 +642,8 @@ def dashboard():
         selected = None
     users = {}
     member_models = {}
-    for u in db().execute('SELECT * FROM users ORDER BY name COLLATE NOCASE'):
-        item = {'id':u['id'],'name':u['name'],'short_limit':u['short_limit'],'weekly_limit':u['weekly_limit'],
+    for u in db().execute('SELECT id,name FROM users ORDER BY name COLLATE NOCASE'):
+        item = {'id':u['id'],'name':u['name'],
                 'devices':[],'periods':dict.fromkeys(('today','week','month','all'),0)}
         for k in results:
             available = results[k][0] is not None
@@ -689,21 +673,18 @@ def dashboard():
             group['tokens'] += row['tokens']
             group['pct'] += row['pct']
         member['devices'].append(item)
+    equal_share = 100 / len(users) if users else None
     for item in users.values():
+        item.update(limit=equal_share,short_limit=equal_share,weekly_limit=equal_share)
         for k in results:
-            limit = item[k+'_limit']
             value = item[k]['pct']
-            item[k]['over'] = limit is not None and value is not None and value+1e-10>=limit
-        limit = item['weekly_limit'] if item['weekly_limit'] is not None else item['short_limit']
-        item['limit'] = limit
+            item[k]['over'] = value is not None and value >= equal_share
         item['cycle'] = dict(item[selected]) if selected else {'pct':None,'tokens':None,'over':False}
         models = sorted(member_models[item['id']].values(),
                         key=lambda row:(-row['tokens'],row['model'] or ''))
         for row in models:
             row['token_share'] = row['tokens']/item['cycle']['tokens'] if item['cycle']['tokens'] else 0.0
         item['cycle']['models'] = models
-        value = item['cycle']['pct']
-        item['cycle']['over'] = limit is not None and value is not None and value+1e-10>=limit
     window = results[selected][0] if selected else None
     return jsonify(now=current,user=public_user(g.user),cycle=window,pending_reset=pending_reset,
                    windows={k:v[0] for k,v in results.items()},members=list(users.values()),

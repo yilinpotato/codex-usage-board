@@ -155,15 +155,22 @@ function sourceLabel(source) {
 }
 function personalNotice() {
   const cycle=state.data.cycle, me=player(), used=me?.cycle?.pct, limit=me?.limit;
-  if(!cycle || cycle.stale || cycle.reset<=currentTime() || !num(limit) ||
-     !num(used) || used<=0 || used+1e-10<limit*.9) return '';
+  if(!cycle || cycle.stale || state.data.pending_reset || !num(limit) || limit<=0 ||
+     !num(cycle.start) || !num(cycle.observed) || !num(cycle.reset) ||
+     !num(used) || used+1e-10<limit*.9) return '';
+  const expires=Math.min(cycle.reset,cycle.observed+1800);
+  if(currentTime()>=expires)return '';
   const reached=used+1e-10>=limit;
-  const stamp=[cycle.start,limit].join('/');
+  const legacyStamp=[cycle.start,limit].join('/');
+  const period=cycle.minutes+'/'+legacyStamp;
+  const stamp=period+(reached?'/reached':'/near');
   const key='codex-usage.notice.'+me.id;
-  if(dismissedNotices.get(key)===stamp)return '';
-  try {if(localStorage.getItem(key)===stamp)return '';} catch {}
-  const message=reached?'你本轮的用量已达到约定上限，仍可照常使用。':'你本轮的用量快到约定上限了，手头的任务可以继续。';
-  return '<aside class="personal-note '+(reached?'reached':'')+'"><p>'+message+'</p><button class="textbtn" data-action="dismiss-note" data-stamp="'+esc(stamp)+'">知道了</button></aside>';
+  const dismissed=[dismissedNotices.get(key)];
+  try {dismissed.push(localStorage.getItem(key));} catch {}
+  // Older versions saved a single dismissal for both stages. Keep the soft reminder quiet.
+  if(dismissed.includes(stamp) || dismissed.includes(period+'/reached') || (!reached && dismissed.includes(legacyStamp)))return '';
+  const message=reached?'你本轮已用到自己的平均份额，仍可照常使用。':'你本轮的用量快到自己的平均份额了，手头的任务可以继续。';
+  return '<aside class="personal-note '+(reached?'reached':'')+'" data-expires="'+expires+'"><p>'+message+'</p><button class="textbtn" data-action="dismiss-note" data-stamp="'+esc(stamp)+'">知道了</button></aside>';
 }
 function overview() {
   const w=state.data.cycle;
@@ -255,7 +262,7 @@ function devices() {
   const owners=state.data.members;
   const groups=owners.map(owner=>{
     const devs=owner.devices || [];
-    return '<article class="devicecard"><div class="between"><h3>'+esc(owner.name)+(owner.id===state.user.id?' <span class="badge">我</span>':'')+'</h3><span class="sub">'+count(devs.length)+' 台设备</span></div>'+(admin?'<button class="textbtn" data-action="limits" data-id="'+owner.id+'">调整用量提醒</button>':'')+
+    return '<article class="devicecard"><div class="between"><h3>'+esc(owner.name)+(owner.id===state.user.id?' <span class="badge">我</span>':'')+'</h3><span class="sub">'+count(devs.length)+' 台设备</span></div>'+
       (devs.length?devs.map(dev=>deviceRow(dev,admin || owner.id===state.user.id)).join(''):'<p class="sub device-meta">尚未绑定设备</p>')+'</article>';
   }).join('');
   return '<section class="devicecard"><h2>接入电脑</h2><p class="sub">每台电脑每 15 分钟同步一次。</p><div class="actionrow">'+
@@ -292,11 +299,6 @@ function showCode(code,kind) {
     '<textarea id="invite-text" class="copy-fallback" aria-label="邀请信息" readonly hidden>'+esc(shared)+'</textarea>'+
     '<div class="actionrow"><button data-action="copy-code" class="btn primary">'+(pair?'复制配对码':'复制邀请信息')+'</button></div><p id="invite-status" class="sub" role="status"></p>');
 }
-function editLimits(id) {
-  const m=state.data.members.find(x=>String(x.id)===String(id));
-  const fields='<label>约定上限（占账号总额度的 %）<input type="number" name="limit" min="0" max="100" step="any" value="'+(num(m.limit)?m.limit:'')+'" placeholder="留空关闭提醒"></label>';
-  dialogHtml('调整用量提醒','<p class="sub">'+esc(m.name)+' 的用量达到约定上限的九成时，会收到一条仅自己可见的提醒。</p><form class="form" id="limits" data-id="'+esc(id)+'">'+fields+'<p class="error" role="alert"></p><button class="btn primary">保存</button></form>');
-}
 document.addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-action]');if(!btn)return;
   const act=btn.dataset.action,id=btn.dataset.id,key=btn.dataset.key;
@@ -311,7 +313,6 @@ document.addEventListener('click',async e=>{
     if(act==='close')modal.close();
     if(act==='navigate'){state.page=key;render();}
     if(act==='refresh'){await refresh();toast('已刷新');}
-    if(act==='limits')editLimits(id);
     if(act==='dismiss-note'){
       const noticeKey='codex-usage.notice.'+state.user.id;
       dismissedNotices.set(noticeKey,btn.dataset.stamp);
@@ -335,24 +336,17 @@ document.addEventListener('click',async e=>{
   } catch(error){toast(error.message||'操作失败，请稍后重试');} finally{btn.disabled=false;}
 });
 document.addEventListener('submit',async e=>{
-  const form=e.target;if(!['limits','device-code'].includes(form.id))return;e.preventDefault();
+  const form=e.target;if(form.id!=='device-code')return;e.preventDefault();
   const submit=form.querySelector('button'),err=form.querySelector('.error');
   if(submit.disabled)return;
   submit.disabled=true;err.textContent='';
-  const fields=Object.fromEntries(new FormData(form));
   try {
-    if(form.id==='device-code'){
-      const code=fields.code.trim();
-      if(!/^[0-9A-HJKMNP-TV-Z]{12}$/i.test(code.replace(/[\s-]/g,'')))throw new Error('请输入电脑上显示的 12 位设备登录码。');
-      form.elements.code.value='';
-      state.user=(await api('device-login',{code})).user;
-      if(!state.user)throw new Error('登录未成功，请重新获取设备登录码。');
-      await refresh();
-    } else {
-      const number=v=>v.trim()===''?null:Number(v);
-      await api('limits',{user_id:Number(form.dataset.id),limit:number(fields.limit)});
-      modal.close();await refresh();toast('提醒设置已保存');
-    }
+    const code=form.elements.code.value.trim();
+    if(!/^[0-9A-HJKMNP-TV-Z]{12}$/i.test(code.replace(/[\s-]/g,'')))throw new Error('请输入电脑上显示的 12 位设备登录码。');
+    form.elements.code.value='';
+    state.user=(await api('device-login',{code})).user;
+    if(!state.user)throw new Error('登录未成功，请重新获取设备登录码。');
+    await refresh();
   } catch(error){err.textContent=error.message||'操作失败，请稍后重试';} finally{submit.disabled=false;}
 });
 modal.addEventListener('click',e=>{
@@ -380,6 +374,8 @@ async function init(){
   }
 }
 setInterval(()=>{
+  const notice=root.querySelector('.personal-note');
+  if(notice && currentTime()>=Number(notice.dataset.expires))notice.remove();
   document.querySelectorAll('[data-countdown]').forEach(item=>{
     const t=item.dataset.countdown?Number(item.dataset.countdown):null;
     item.textContent=clockText(t);

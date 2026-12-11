@@ -69,13 +69,15 @@ class UsageServiceTest(unittest.TestCase):
         self.assertEqual(self.sync(c,[self.use('c',t-20,10)]).status_code,200)
         limits={'user_id':self.guestid,'short_limit':8,'weekly_limit':None}
         self.assertEqual(self.user.post('/api/limits',json=limits).status_code,403)
-        self.assertEqual(self.admin.post('/api/limits',json=limits).status_code,200)
+        self.assertEqual(server.app.test_client().post('/api/limits',json=limits).status_code,401)
+        refusal = self.admin.post('/api/limits',json=limits)
+        self.assertEqual((refusal.status_code,refusal.json['error_code']),(409,'limits_read_only'))
         dash=self.user.get('/api/dashboard').json
         self.assertEqual(len(dash['members']),2)
         self.assertEqual(dash['windows']['short']['remaining'],70)
         self.assertEqual(dash['windows']['short']['unattributed'],10)
         guest=next(m for m in dash['members'] if m['name']=='guest')
-        self.assertEqual(guest['short'],{'over':True,'pct':8.0,'tokens':40})
+        self.assertEqual(guest['short'],{'over':False,'pct':8.0,'tokens':40})
         self.assertEqual(guest['periods']['all'],40)
         self.assertIsNone(guest['weekly']['pct'])
         self.assertEqual(len(guest['devices']),3)
@@ -141,7 +143,6 @@ class UsageServiceTest(unittest.TestCase):
         self.sync(desktop,[self.use('pc',t-20,80)],[self.snap(t-100,end,0),
                   self.snap(t,end,11),week(t-100,0),week(t,35)])
         self.sync(laptop,[self.use('lap',t-20,20)])
-        self.admin.post('/api/limits',json={'user_id':self.guestid,'limit':7})
         data=self.user.get('/api/dashboard').json
         self.assertEqual(data['cycle']['used'],35)
         self.assertEqual({h['window_minutes'] for h in data['history']},{10080})
@@ -149,8 +150,8 @@ class UsageServiceTest(unittest.TestCase):
         dev=next(d for d in owner['devices'] if d['name']=='test desktop')
         self.assertEqual(dev['cycle'],{'tokens':80,'pct':28})
         guest=next(m for m in data['members'] if m['id']==self.guestid)
-        self.assertEqual(guest['limit'],7)
-        self.assertTrue(guest['cycle']['over'])
+        self.assertEqual(guest['limit'],50)
+        self.assertFalse(guest['cycle']['over'])
         self.t=t+3600
         self.sync(laptop,[],[self.snap(self.t,end,14)])
         self.assertEqual(self.user.get('/api/dashboard').json['cycle']['used'],14)
@@ -159,6 +160,65 @@ class UsageServiceTest(unittest.TestCase):
         self.assertIsNone(data['cycle'])
         self.assertTrue(data['pending_reset'])
         self.assertIsNone(data['members'][0]['devices'][0]['cycle']['pct'])
+
+    def test_share_tracks_joined_members_and_preserves_legacy_settings(self):
+        with patch.dict(os.environ,TOKEN_DB=os.path.join(self.tmp.name,'one-member.sqlite')):
+            with server.app.app_context():
+                server.initialize()
+                with server.db():
+                    uid=server.db().execute("""INSERT INTO users(name,password,admin,short_limit,weekly_limit)
+                                             VALUES ('host','',1,7,9)""").lastrowid
+                    login_code,_=server.mint_login_code(uid)
+            admin=server.app.test_client()
+            admin.post('/api/device-login',json={'code':login_code})
+            def check(expected_count):
+                members=admin.get('/api/dashboard').json['members']
+                self.assertEqual(len(members),expected_count)
+                for m in members:
+                    self.assertEqual([m[k] for k in ('limit','short_limit','weekly_limit')],[100/expected_count]*3)
+            check(1)
+            invite=admin.post('/api/invites',json={}).json['code']
+            check(1)
+            for name in ('desktop','laptop'):
+                self.device(admin,name)
+            check(1)
+            read_only=admin.post('/api/limits',json={'user_id':uid,'limit':1})
+            self.assertEqual(read_only.status_code,409)
+            with server.app.app_context():
+                old=server.db().execute('SELECT short_limit,weekly_limit FROM users WHERE id=?',(uid,)).fetchone()
+                self.assertEqual(tuple(old),(7,9))
+            guest=server.app.test_client()
+            guest.post('/api/register',json={'code':invite,'name':'guest'})
+            check(2)
+            invite=admin.post('/api/invites',json={}).json['code']
+            guest.post('/api/enroll-device',json={'code':invite,'name':'new','device_name':'pc'})
+            check(3)
+
+    def test_fractional_equal_share_controls_reminders_for_each_window(self):
+        owner=self.device(self.admin,'desk')
+        t=self.t
+        end=t+6000
+        quota=100/3
+        def weekly(ts,used):
+            return dict(ts=ts,window_minutes=10080,used=used,reset=t+604000)
+        result=self.sync(owner,[self.use('first',t-30,64)],
+                         [self.snap(t-60,end,0),self.snap(t,end,quota-0.00001),
+                          weekly(t-60,0),weekly(t,quota)])
+        self.assertEqual(result.status_code,200)
+        def owner_stats():
+            return next(m for m in self.admin.get('/api/dashboard').json['members'] if m['name']=='admin')
+        self.assertFalse(owner_stats()['weekly']['over'])
+        invite=self.admin.post('/api/invites',json={}).json['code']
+        server.app.test_client().post('/api/enroll-device',json={'code':invite,'name':'third','device_name':'pc'})
+        owner_view=owner_stats()
+        self.assertFalse(owner_view['short']['over'])
+        self.assertTrue(owner_view['weekly']['over'])
+        self.assertTrue(owner_view['cycle']['over'])
+        # The collector keeps reporting after reaching an agreed share.
+        self.t+=60
+        self.assertEqual(self.sync(owner,[self.use('after',self.t-20,64)],
+                                  [weekly(self.t,quota+1)]).status_code,200)
+        self.assertEqual(owner_stats()['cycle']['tokens'],128)
 
     def test_account_binding_source_priority_and_legacy_compatibility(self):
         dev = self.device(self.user,'tagged')
