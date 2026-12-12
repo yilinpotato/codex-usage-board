@@ -173,7 +173,8 @@ def post(settings, route, body):
     headers = {"Content-Type": "application/json", "User-Agent": "CodexUsageSync/1"}
     if "credential" in settings:
         headers["Authorization"] = "Bearer " + read_protected(settings["credential"], server=settings["server"])
-    req = request.Request(settings["server"] + route, json.dumps(body, separators=(",", ":")).encode(), headers)
+    payload = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+    req = request.Request(settings["server"] + route, payload, headers)
     try:
         with request.build_opener(NoRedirect()).open(req, timeout=35) as response:
             return json.load(response)
@@ -181,8 +182,8 @@ def post(settings, route, body):
         with exc:
             if exc.code == 401 and route in ("api/device-login-code", "api/browser-approve"):
                 raise RuntimeError("设备绑定已失效。请在看板中确认设备状态后重新配对。") from None
-            if exc.code == 409 and route == "api/sync":
-                raise RuntimeError("Shared-account mismatch. Select the same Codex account as other members and check device binding.") from None
+            if exc.code == 409 and route in ("api/sync", "api/account-scope"):
+                raise RuntimeError("共享账号校验失败，本次数据未上传。请确认看板绑定的账号。") from None
             enrollment_error = None
             if route == "api/enroll-device" and exc.code in (409, 422):
                 try:
@@ -363,27 +364,6 @@ def files(home, since):
                 yield path
 
 
-def read_header(stream):
-    line = stream.readline()
-    if not line:
-        return {}
-    obj = json.loads(line)
-    return obj["payload"] if obj.get("type") == "session_meta" else {}
-
-
-def account_hash(home, since):
-    candidates = sorted(files(home, since), key=lambda p: p.stat().st_mtime, reverse=True)
-    for path in candidates:
-        try:
-            with open_log(path) as stream:
-                account = read_header(stream).get("creator_account_id")
-            if account:
-                return digest(account)
-        except (OSError, ValueError):
-            continue
-    return None
-
-
 def protect(value, purpose="credential", server=None):
     if sys.platform == "darwin":
         if not server:
@@ -469,8 +449,7 @@ def setup(args):
             raise ValueError("请填写邀请码或配对码。")
         device = (os.getenv("CODEX_USAGE_DEVICE_NAME") or socket.gethostname() or "我的电脑").strip()[:48]
         since = int(time.time()) - args.history_days * 86400
-        settings = {"server": url, "home": str(home), "since": since,
-                    "account": account_hash(home, since), "include_unscoped": args.include_unscoped}
+        settings = {"server": url, "home": str(home), "since": since}
         body = {"code": code, "device_name": device, "enrollment_secret": secrets.token_urlsafe(32)}
         save_json(pending_file, protect(json.dumps({"settings": settings, "body": body}), "pending", url))
     while True:
@@ -499,19 +478,22 @@ def setup(args):
     print(f"已绑定到 {result['username']}。")
 
 
-def database():
-    db = sqlite3.connect(DATA_DIR / "queue.sqlite3")
+def valid_tag(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def database(account):
+    if not valid_tag(account):
+        raise ValueError("必须先确认看板绑定的共享账号。")
+    # Older checkpoints and queued rows never recorded their own account.
+    # Leave that database untouched. Per-account v2 queues start with a full replay.
+    db = sqlite3.connect(DATA_DIR / f"queue-v2-{account}.sqlite3")
     db.executescript("""
     CREATE TABLE IF NOT EXISTS checkpoints(path TEXT PRIMARY KEY, size INTEGER, modified INTEGER,
         offset INTEGER, state TEXT);
     CREATE TABLE IF NOT EXISTS outbox(kind TEXT, id TEXT, data TEXT, PRIMARY KEY(kind,id));
     """)
-    # Version 0 checkpoints predate model capture. Re-read the same retained
-    # files once, preserving pending offline uploads and their original IDs.
-    with db:
-        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-            db.execute("DELETE FROM checkpoints")
-            db.execute("PRAGMA user_version=1")
+    db.execute("PRAGMA user_version=2")
     return db
 
 
@@ -523,20 +505,20 @@ def queue(db, kind, key, item):
         (kind,key,json.dumps(item,separators=(",",":"))))
 
 
-def record_usage(db, key, ts, data, model=None):
+def record_usage(db, key, ts, data, account, model=None):
     numbers = {k: int(data.get(k) or 0) for k in ("input_tokens", "cached_input_tokens", "output_tokens")}
     if min(numbers.values()) < 0 or numbers["cached_input_tokens"] > numbers["input_tokens"]:
         return
     ident = digest(key)
     if numbers["input_tokens"] or numbers["output_tokens"]:
-        item = {"id":ident, "ts":ts, "input":numbers["input_tokens"],
+        item = {"account_tag":account, "id":ident, "ts":ts, "input":numbers["input_tokens"],
                 "cached":numbers["cached_input_tokens"], "output":numbers["output_tokens"]}
         if model:
             item["model"] = model
         queue(db, "usage", ident, item)
 
 
-def record_snapshot(db, ts, limits):
+def record_snapshot(db, ts, limits, account):
     if not limits or limits.get("limit_id") not in (None, "codex"):
         return
     for key in ("primary", "secondary"):
@@ -549,10 +531,43 @@ def record_snapshot(db, ts, limits):
         if reset <= ts or reset > ts + minutes*60 + 86400:
             continue
         queue(db, "snapshots", f"{ts}:{minutes}:{reset}:{used}",
-              {"ts":ts, "window_minutes":minutes, "used":used, "reset":reset, "source":"log"})
+              {"account_tag":account, "ts":ts, "window_minutes":minutes, "used":used, "reset":reset, "source":"log"})
+
+
+def account_evidence(data, account):
+    if not isinstance(data, dict):
+        return None
+    if any(data[key] not in ("chatgpt", "chatgptAuthTokens") for key in ("auth_mode","authMode") if key in data):
+        return False
+    # A creator, user, session or thread identifier is not request billing evidence.
+    ids = [data[key] for key in ("chatgpt_account_id","account_id","chatgptAccountId","accountId") if key in data]
+    if ids:
+        return all(isinstance(raw, str) and raw and digest(raw) == account for raw in ids)
+    return None
+
+
+def provider_evidence(data):
+    if not isinstance(data, dict):
+        return None
+    if any(data.get(key) for key in ("gateway","usage_url","usageUrl","base_url","baseUrl")):
+        return False
+    names = [data[key] for key in ("model_provider","modelProvider","model_provider_id","modelProviderId",
+                                   "provider_id","providerId","provider")
+             if key in data]
+    return all(name == "openai" for name in names) if names else None
+
+
+def first_party_event(header_provider, *payloads):
+    details = [provider_evidence(payload) for payload in payloads]
+    if header_provider is False or False in details:
+        return False
+    return True in details or header_provider is True
 
 
 def scan_file(db, path, settings):
+    account = settings.get("account")
+    if not valid_tag(account):
+        return
     stat = path.stat()
     key = str(path)
     row = db.execute("SELECT size,modified,offset,state FROM checkpoints WHERE path=?", (key,)).fetchone()
@@ -563,21 +578,20 @@ def scan_file(db, path, settings):
         if not header.endswith(b"\n"):
             return
         first = json.loads(header)
+        if not isinstance(first,dict):
+            return
         meta = first.get("payload") if first.get("type") == "session_meta" else {}
+        if not isinstance(meta,dict):
+            return
+        header_provider = provider_evidence(meta)
         first_line = None if meta else header
-        identity = meta.get("creator_account_id")
-        if settings.get("account"):
-            if identity and digest(identity) != settings["account"]:
-                return
-            if not identity and not settings.get("include_unscoped"):
-                return
         if row and path.suffix == ".jsonl" and stat.st_size > row[0]:
             state = json.loads(row[3])
             first_line = None
             stream.seek(row[2])
         else:
             state = {"modern": False, "last_total": 0}
-        turn_models = state.setdefault("turn_models", {})
+        turns = state.setdefault("turns", {})
         session_id = meta.get("id") or meta.get("session_id") or path.name.split(".jsonl")[0]
         legacy = []
         # Legacy forks replay their parent's counts and may rewrite timestamps. Ignore their
@@ -593,41 +607,62 @@ def scan_file(db, path, settings):
                 continue
             try:
                 msg = json.loads(line)
+                if not isinstance(msg,dict):
+                    continue
                 data = msg.get("payload") or {}
                 if not isinstance(data,dict):
                     continue
                 kind = msg.get("type")
                 turn = data.get("turn_id")
                 if kind == "turn_context":
-                    model = public_model(data.get("model"))
-                    state["active_model"] = model
+                    context = [public_model(data.get("model")), provider_evidence(data)]
+                    state["active_context"] = context
                     if turn:
-                        turn_models[turn] = model
-                        if len(turn_models)>64:
-                            del turn_models[next(iter(turn_models))]
+                        turns[turn] = context
+                        if len(turns)>64:
+                            del turns[next(iter(turns))]
                     continue
                 if kind == "event_msg" and data.get("type") == "task_started":
-                    state["active_model"] = turn_models.get(turn)
+                    state["active_context"] = turns.get(turn)
                     continue
                 stamp = msg.get("timestamp")
                 ts = timestamp(stamp)
                 # An explicit request model wins, including an unrecognized
                 # model: never mislabel it as the active turn's default.
-                model = (public_model(data["model"]) if data.get("model") else
-                         turn_models.get(turn) if turn else state.get("active_model"))
+                context_model, turn_provider = (turns.get(turn) if turn else state.get("active_context")) or (None, None)
+                if turn_provider is False or header_provider is False:
+                    continue
+                provider = turn_provider if turn_provider is not None else header_provider
+                model = public_model(data["model"]) if data.get("model") else context_model
                 if kind == "token_usage_record" and data.get("response_id"):
                     state["modern"] = True
-                    if ts >= settings["since"] and data.get("thread_id", session_id) == session_id:
-                        record_usage(db, "req:" + data["response_id"], ts, data.get("usage") or {},model)
+                    usage = data.get("usage") or {}
+                    evidence = (account_evidence(data, account), account_evidence(usage, account))
+                    if (ts >= settings["since"] and data.get("thread_id", session_id) == session_id
+                            and True in evidence and False not in evidence
+                            and isinstance(usage, dict) and first_party_event(provider, data, usage)):
+                        record_usage(db, "req:" + data["response_id"], ts, usage, account, model)
                     continue
                 if msg.get("type") != "event_msg" or data.get("type") != "token_count":
                     continue
-                if ts >= settings["since"]:
-                    record_snapshot(db, ts, data.get("rate_limits"))
-                if state["modern"]:
-                    continue
+                limits = data.get("rate_limits")
+                event_account = account_evidence(data, account)
+                if (ts >= settings["since"] and event_account is not False and account_evidence(limits, account) is True
+                        and first_party_event(provider, data, limits)):
+                    record_snapshot(db, ts, limits, account)
                 info = data.get("info") or {}
+                if state["modern"] or not isinstance(info,dict):
+                    continue
+                last = info.get("last_token_usage")
+                # token_count events may repeat the last response when only quota changes.
+                # The account on that response, rather than the current quota event, owns its tokens.
+                if (event_account is False or account_evidence(info,account) is False
+                        or account_evidence(last,account) is not True
+                        or not first_party_event(provider, data, info, last)):
+                    continue
                 cumulative = info.get("total_token_usage") or {}
+                if not isinstance(cumulative,dict):
+                    continue
                 total = int(cumulative.get("total_tokens") or 0)
                 if total <= 0 or total == state["last_total"]:
                     continue
@@ -639,9 +674,8 @@ def scan_file(db, path, settings):
                         state["fork_stamp"] = stamp
                     if stamp == state["fork_stamp"] or ts < header_ts:
                         continue
-                last = info.get("last_token_usage")
                 if ts >= settings["since"] and last:
-                    legacy.append((f"legacy:{session_id}:{total}:{stamp}", ts, last,model))
+                    legacy.append((f"legacy:{session_id}:{total}:{stamp}", ts, last, account, model))
             except (ValueError, TypeError, KeyError, OverflowError):
                 continue
         if not state["modern"]:
@@ -777,18 +811,95 @@ def app_server(exe, home):
         proc.stdout.close()
 
 
-def live_data(rpc, expected, now):
-    account = rpc(2,"account/read",{"refreshToken":False})
-    auth = account.get("account") or {}
-    account_id = (account.get("workspaceRouting") or {}).get("chatgptAccountId")
-    if auth.get("type") != "chatgpt" or not account_id or digest(account_id) != expected:
+def masked_email(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[^@\s\x00-\x1f]+@[^@\s\x00-\x1f]+", value):
+        return None
+    local, domain = value.split("@")
+    if not value.isprintable() or len(value) > 254:
+        return None
+    # Keep only one initial on each side. The domain can identify an employer.
+    return f"{local[0] if len(local)>1 else ''}***@{domain[0] if len(domain)>1 else ''}***"
+
+
+def read_identity(rpc):
+    reply = rpc(2, "account/read", {"refreshToken":False})
+    if "account" in reply and reply["account"] is None:
+        return "signed_out", None, None
+    auth, route = reply.get("account"), reply.get("workspaceRouting")
+    if isinstance(auth, dict) and auth.get("type") in ("apiKey", "amazonBedrock", "gcp"):
+        return "other", None, None
+    if isinstance(auth, dict) and auth.get("type") == "chatgpt":
+        identity = route.get("chatgptAccountId") if isinstance(route, dict) else None
+        if isinstance(identity, str) and identity.strip():
+            return "chatgpt", identity, masked_email(auth.get("email"))
+    return "unavailable", None, None
+
+
+def identity_status(kind, identity, expected):
+    if kind == "chatgpt":
+        if not expected:
+            return "unavailable"
+        return "shared" if digest(identity) == expected else "other"
+    return kind
+
+
+def local_identity(home):
+    exe = codex_executable()
+    if not exe:
+        raise RuntimeError("请先在这台电脑登录要统计的 Codex 账号。")
+    with app_server(exe, home) as rpc:
+        _, identity, email = read_identity(rpc)
+    if identity is None:
+        raise RuntimeError("Codex 尚未提供已登录的 ChatGPT 工作区身份，暂时无法绑定。")
+    return identity, email
+
+
+def shared_scope(settings):
+    info = post(settings, "api/account-scope", None)
+    if "account_tag" not in info:
+        raise RuntimeError("服务器未提供共享账号信息，请检查服务端版本。")
+    if info["account_tag"] is not None:
+        if not valid_tag(info["account_tag"]):
+            raise RuntimeError("服务器返回了无效的共享账号信息。")
+        return info["account_tag"]
+    if info.get("can_initialize") is not True:
+        return None
+    if not (sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    home = Path(settings["home"])
+    try:
+        identity, _ = local_identity(home)
+    except PROBE_ERRORS:
+        print("暂时无法确认本机的 ChatGPT 工作区，请先在 Codex 登录共享账号。")
+        return None
+    tag = digest(identity)
+    print(f"要将当前 Codex 登录的 ChatGPT 账号设为共享账号吗？（工作区指纹 {tag[:12]}）")
+    if input("核对后输入「确认」，直接回车可稍后再办：").strip() != "确认":
+        return None
+    if local_identity(home)[0] != identity:
+        raise RuntimeError("确认期间 Codex 账号已切换，请重新确认。")
+    response = post(settings, "api/account-scope", {"account_tag":tag})
+    if response.get("account_tag") != tag:
+        raise RuntimeError("服务器未确认此次账号绑定。")
+    return tag
+
+
+def quota_rows(rpc, account_id, expected, now):
+    config = rpc(3, "config/read", {"includeLayers":False}).get("config")
+    if (not isinstance(config, dict) or "model_provider" not in config
+            or config["model_provider"] not in (None, "openai") or config.get("gateway")
+            or "openai" in (config.get("model_providers") or {})
+            or config.get("chatgpt_base_url") not in (None, "https://chatgpt.com/backend-api", "https://chatgpt.com/backend-api/")
+            or config.get("openai_base_url") not in (None, "https://api.openai.com/v1", "https://api.openai.com/v1/")):
         return []
-    result = rpc(3,"account/rateLimits/read",{})
-    if result.get("accountId") and result["accountId"] != account_id:
+    result = rpc(4,"account/rateLimits/read",{})
+    # Only the account identity from the usage response proves which account
+    # supplied its quota. The local login can change while the RPC is in flight.
+    if result.get("accountId") != account_id:
         return []
     buckets = result.get("rateLimitsByLimitId")
     general = buckets.get("codex") if buckets else result.get("rateLimits")
-    if not general or general.get("limitId") not in (None,"codex"):
+    if not general or (general.get("limitId") != "codex" and not (buckets and general.get("limitId") is None)):
         return []
     ts = int(now())
     rows = []
@@ -797,22 +908,66 @@ def live_data(rpc, expected, now):
         minutes, used, reset = w.get("windowDurationMins"), w.get("usedPercent"), w.get("resetsAt")
         if (minutes in WINDOWS and isinstance(used,(int,float)) and 0 <= used <= 100
                 and type(reset) is int and ts < reset <= ts+minutes*60+86400):
-            rows.append({"ts":ts,"window_minutes":minutes,"used":used,"reset":reset,"source":"live"})
+            rows.append({"account_tag":expected,"ts":ts,"window_minutes":minutes,"used":used,"reset":reset,"source":"live"})
     return rows
 
 
+PROBE_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, queue_module.Empty)
+
+
+def live_data(rpc, expected, now):
+    kind, identity, _ = read_identity(rpc)
+    status = identity_status(kind, identity, expected)
+    if status == "shared":
+        try:
+            return status, quota_rows(rpc, identity, expected, now)
+        except PROBE_ERRORS as exc:
+            LOG.info("Live quota unavailable (%s)", type(exc).__name__)
+    return status, []
+
+
 def fetch_live(settings):
-    if not settings.get("account"):
-        return []
+    if not Path(settings["home"]).is_dir():
+        return "unavailable", []
     try:
         exe = codex_executable()
         if exe:
             with app_server(exe, Path(settings["home"])) as rpc:
-                return live_data(rpc, settings["account"], time.time)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, queue_module.Empty) as exc:
+                return live_data(rpc, settings.get("account"), time.time)
+    except PROBE_ERRORS as exc:
         # Never log protocol replies (account/read can contain an email) or environment data.
         LOG.info("Live quota unavailable (%s); syncing retained snapshots", type(exc).__name__)
-    return []
+    return "unavailable", []
+
+
+def show_account():
+    home, expected, board = DEFAULT_HOME, None, "本机尚未绑定看板。"
+    if SETTINGS.is_file():
+        settings, _ = bound_device()
+        home = Path(settings["home"])
+        try:
+            expected = post(settings, "api/account-scope", None).get("account_tag")
+            if not valid_tag(expected):
+                expected = None
+            board = "看板尚未确认共享账号。"
+        except PROBE_ERRORS:
+            board = "暂时无法连接看板。"
+    try:
+        exe = codex_executable()
+        if not exe or not home.is_dir():
+            raise RuntimeError("missing local client")
+        with app_server(exe, home) as rpc:
+            kind, identity, email = read_identity(rpc)
+    except PROBE_ERRORS:
+        kind, identity, email = "unavailable", None, None
+    if kind == "chatgpt":
+        print("本机 Codex 已登录 ChatGPT" + (f"（{email}）" if email else "") + "。")
+        if expected is not None:
+            board = "当前是看板的共享账号。" if digest(identity) == expected else "当前使用的是其他账号。"
+        print(board)
+    else:
+        print({"other":"本机 Codex 正在使用其他登录方式。",
+               "signed_out":"本机 Codex 尚未登录。", "unavailable":"暂时无法确认本机 Codex 账号。"}[kind])
 
 
 
@@ -826,32 +981,35 @@ def run_sync():
         if pending_file.exists():
             clear_pending(pending_file)
     home = Path(settings["home"])
-    if not home.is_dir():
-        raise ValueError("Configured Codex home does not exist.")
-    if not settings.get("account"):
-        identity = account_hash(home, settings["since"])
-        if identity:
-            settings["account"] = identity
-            save_json(SETTINGS, settings)
-    with contextlib.closing(database()) as db:
+    account = shared_scope(settings)
+    settings["account"] = account
+    if not account:
+        status, _ = fetch_live(settings)
+        if not post(settings, "api/sync", {"usage":[], "snapshots":[], "account_status":status}).get("ok"):
+            raise RuntimeError("服务器未确认设备状态。")
+        LOG.info("等待管理员确认共享账号，本次仅更新了设备状态。")
+        return
+    # Never take the upload scope from settings created by an older collector.
+    with contextlib.closing(database(account)) as db:
         for path in files(home, settings["since"]):
             try:
                 with db:
                     scan_file(db, path, settings)
             except (OSError, EOFError, ValueError) as exc:
                 LOG.warning("Skipped unreadable session (%s)", type(exc).__name__)
+        status, snapshots = fetch_live(settings)
         with db:
-            for item in fetch_live(settings):
+            for item in snapshots:
                 key = f"live:{item['ts']}:{item['window_minutes']}"
                 queue(db, "snapshots", key, item)
         first = True
         while True:
-            rows = db.execute("SELECT rowid,kind,data FROM outbox ORDER BY rowid LIMIT 750").fetchall()
+            rows = db.execute("""SELECT rowid,kind,data FROM outbox WHERE
+                    CASE WHEN json_valid(data) THEN json_extract(data,'$.account_tag') END=?
+                    AND kind IN ('usage','snapshots') ORDER BY rowid LIMIT 750""", (account,)).fetchall()
             if not first and not rows:
                 break
-            body = {"usage": [], "snapshots": []}
-            if settings.get("account"):
-                body["account_tag"] = settings["account"]
+            body = {"scope_version":2, "account_tag":account, "account_status":status, "usage":[], "snapshots":[]}
             for _, kind, data in rows:
                 body[kind].append(json.loads(data))
             if not post(settings, "api/sync", body).get("ok"):
@@ -886,8 +1044,10 @@ def main():
     pair.add_argument("--server")
     pair.add_argument("--codex-home", default=DEFAULT_HOME)
     pair.add_argument("--history-days", type=int, default=7)
-    pair.add_argument("--include-unscoped", action="store_true")
+    pair.add_argument("--include-unscoped", action="store_true", help=argparse.SUPPRESS)  # old installer compatibility
     sub.add_parser("sync")
+    sub.add_parser("account", help="Show this computer's Codex sign-in and shared-account match.")
+    sub.add_parser("bind-account", help="Confirm the shared Codex account from the administrator's terminal.")
     sub.add_parser("open", help="Open the dashboard using this paired device.")
     sub.add_parser("approve", help="Confirm a browser sign-in copied on this computer.")
     if sys.platform == "darwin":
@@ -899,6 +1059,9 @@ def main():
     logging.basicConfig(level=logging.INFO, handlers=([h, logging.StreamHandler()] if sys.stderr else [h]),
                         format="%(asctime)s %(levelname)s %(message)s")
     try:
+        if args.action == "account":
+            show_account()
+            return 0
         if args.action == "open":
             # Reading the atomic device configuration can run alongside a sync.
             open_dashboard()
@@ -912,6 +1075,9 @@ def main():
         with single_instance():
             if args.action == "pair":
                 setup(args)
+            elif args.action == "bind-account":
+                if shared_scope(bound_device()[0]) is None:
+                    print("等待管理员在本机确认共享账号。")
             elif args.action == "forget-local":
                 forget_local()
             else:

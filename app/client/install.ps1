@@ -127,14 +127,16 @@ $venv = Join-Path $installDir 'venv'
 $python = Join-Path $venv 'Scripts/python.exe'
 $collector = Join-Path $installDir 'collector.py'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'collector.py') -Destination $collector -Force
+$launcher = Join-Path $installDir 'updater.py'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'updater.py') -Destination $launcher -Force
 if (-not $bound) {
     $params = @('pair','--server',$Server,'--codex-home',$CodexHome,'--history-days',$HistoryDays)
-    if ($IncludeUnscoped) { $params += '--include-unscoped' }
-    & $python $collector @params
+    if ($IncludeUnscoped) { Write-Host '仅统计已确认属于共用账号的记录。' }
+    & $python -I $launcher @params
     if ($LASTEXITCODE) { throw '绑定尚未完成，请按上方提示重新运行安装同步。' }
 }
 $pythonw = Join-Path $venv 'Scripts/pythonw.exe'
-$openArgs = ('"{0}" open' -f $collector)
+$openArgs = ('-I "{0}" open' -f $launcher)
 $appProtocol = 'HKCU:\Software\Classes\codex-usage'
 New-Item -Path $appProtocol -Force | Out-Null
 Set-Item -LiteralPath $appProtocol -Value 'URL:Codex quota dashboard'
@@ -153,12 +155,12 @@ if ($desktop -and (Test-Path -LiteralPath $desktop)) {
     $shortcut.Save()
     $approveShortcut = $shell.CreateShortcut((Join-Path $desktop '确认看板登录.lnk'))
     $approveShortcut.TargetPath = $pythonw
-    $approveShortcut.Arguments = ('"{0}" approve' -f $collector)
+    $approveShortcut.Arguments = ('-I "{0}" approve' -f $launcher)
     $approveShortcut.WorkingDirectory = $installDir
     $approveShortcut.Description = '确认刚刚从看板复制的浏览器登录请求'
     $approveShortcut.Save()
 }
-$action = New-ScheduledTaskAction -Execute $pythonw -Argument ('"{0}" sync' -f $collector)
+$action = New-ScheduledTaskAction -Execute $pythonw -Argument ('-I "{0}" sync' -f $launcher)
 $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(15) -RepetitionInterval (New-TimeSpan -Minutes 15)
 $logon = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
 $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
@@ -166,6 +168,6 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 $taskName = 'CodexUsageSync-' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($repeat,$logon) -Settings $settings -Principal $principal -Force | Out-Null
 Write-Host '已设置每 15 分钟同步。正在上传首次用量……'
-& $python $collector sync
+& $python -I $launcher sync
 if ($LASTEXITCODE) { throw "首次同步尚未成功，定时任务会重试。日志在 $installDir\sync.log" }
 Write-Host '首次同步完成。双击桌面上的「Codex 额度看板」即可查看。'

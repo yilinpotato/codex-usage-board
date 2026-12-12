@@ -8,7 +8,7 @@ if not exist "%syncroot%\venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-"%syncroot%\venv\Scripts\python.exe" "%syncroot%\collector.py" login-code
+"%syncroot%\venv\Scripts\python.exe" -I "%syncroot%\updater.py" login-code
 set "status=%errorlevel%"
 pause
 exit /b %status%

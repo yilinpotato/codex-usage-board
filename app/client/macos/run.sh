@@ -11,6 +11,6 @@ if [[ -z "${SSL_CERT_FILE:-}" && -f "$root/ca-path" ]]; then
 fi
 case "${1:-}" in
     stop|uninstall) exec "$python" -I "$root/mac_setup.py" "$1" ;;
-    open|approve|login-code|sync) exec "$python" -I "$root/collector.py" "$1" ;;
+    open|approve|login-code|sync|account) exec "$python" -I "$root/updater.py" "$1" ;;
     *) echo '请从启动器中选择一项操作。' >&2; exit 1 ;;
 esac

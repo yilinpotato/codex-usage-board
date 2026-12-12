@@ -38,6 +38,11 @@ class UsageServiceTest(unittest.TestCase):
             response=client.post('/api/device-login-code',json={},
                                  headers={'Authorization':'Bearer '+device['token']})
             self.assertEqual(client.post('/api/device-login',json={'code':response.json['code']}).status_code,200)
+            if client is self.admin:
+                self.admin_device=device
+        self.tag='a'*64
+        self.assertEqual(self.admin.post('/api/account-scope',json={'account_tag':self.tag},
+                         headers={'Authorization':'Bearer '+self.admin_device['token']}).status_code,200)
 
     def device(self,client,name):
         code=client.post('/api/pair-codes',json={}).json['code']
@@ -47,10 +52,26 @@ class UsageServiceTest(unittest.TestCase):
 
     def sync(self,dev,usage=(),snapshots=()):
         return self.admin.post('/api/sync',headers={'Authorization':'Bearer '+dev['token']},
-                               json={'usage':list(usage),'snapshots':list(snapshots)})
+                               json={'account_tag':self.tag,'scope_version':2,
+                                     'usage':[dict(row,account_tag=self.tag) for row in usage],
+                                     'snapshots':[dict(row,account_tag=self.tag) for row in snapshots]})
 
     def use(self,rid,ts,tokens):
         return {'id':rid,'ts':ts,'input':tokens-1,'cached':2,'output':1}
+
+    def test_account_heartbeat_preserves_privacy_and_validates_before_writing(self):
+        device=self.admin_device['device_id']
+        headers={'Authorization':'Bearer '+self.admin_device['token']}
+        def details(client):
+            return next(d for m in client.get('/api/dashboard').json['members'] for d in m['devices'] if d['id']==device)
+        for status in ('shared','other','signed_out','unavailable'):
+            body={'account_tag':self.tag,'account_status':status,'usage':[],'snapshots':[]}
+            self.assertEqual(self.admin.post('/api/sync',json=body,headers=headers).status_code,200)
+            self.assertEqual((details(self.admin)['account_status'],details(self.admin)['account_checked_at']),(status,self.t))
+        self.assertNotIn('account_status',details(self.user))
+        for body in ({'account_status':'an email'}, {'account_status':'shared'}, {'account_tag':'b'*64,'account_status':'other'}):
+            self.assertGreaterEqual(self.admin.post('/api/sync',json=body,headers=headers).status_code,400)
+        self.assertEqual(details(self.admin)['account_status'],'unavailable')
 
     def snap(self,ts,reset,used):
         return {'ts':ts,'window_minutes':300,'reset':reset,'used':used}
@@ -227,35 +248,87 @@ class UsageServiceTest(unittest.TestCase):
             return self.admin.post('/api/sync',json=data,
                                    headers={'Authorization':'Bearer '+device['token']})
         row = self.snap(self.t,self.t+9000,25)
-        self.assertEqual(upload(dev,{'snapshots':[row]}).status_code,200)
+        self.assertEqual(upload(dev,{'snapshots':[row]}).status_code,409)
         live = dict(row,source='live')
-        self.assertEqual(upload(dev,{'snapshots':[live], 'account_tag':'a'*64}).status_code,200)
-        self.assertEqual(upload(dev,{'snapshots':[row,dict(row,used=26)]}).status_code,200)
+        self.assertEqual(upload(dev,{'snapshots':[live], 'account_tag':self.tag}).status_code,409)
+        self.assertEqual(self.sync(dev,snapshots=[live]).status_code,200)
+        self.assertEqual(self.sync(dev,snapshots=[row,dict(row,used=26)]).status_code,200)
         dash = self.user.get('/api/dashboard').json
         self.assertEqual(dash['windows']['short']['source'],'live')
         self.assertEqual(dash['windows']['short']['used'],25)
         self.assertEqual([(h['source'],h['used']) for h in dash['history']],[('live',25)])
         self.assertEqual(upload(other,{'account_tag':'b'*64,'usage':[self.use('bad',self.t-10,500)]}).status_code,409)
         self.assertEqual(upload(other,{'account_tag':'raw-account-id'}).status_code,400)
-        self.assertEqual(upload(other,{'snapshots':[dict(row,source='unknown')]}).status_code,400)
+        self.assertEqual(self.sync(other,snapshots=[dict(row,source='unknown')]).status_code,400)
+        correct=dict(scope_version=2,account_tag=self.tag,usage=[dict(self.use('clean',self.t,64),account_tag=self.tag)])
+        for foreign in (dict(row,account_tag='b'*64),row):
+            self.assertEqual(upload(other,dict(correct,snapshots=[foreign])).status_code,409)
+        self.assertEqual(upload(other,dict(correct,account_tag='b'*64)).status_code,409)
+        self.assertEqual(upload(other,dict(correct,usage=[dict(self.use('foreign',self.t,64),account_tag='b'*64)])).status_code,409)
+        self.assertEqual(upload(other,dict(correct,scope_version=1)).status_code,409)
         dash = self.user.get('/api/dashboard').json
         self.assertTrue(all(m['periods']['all']==0 for m in dash['members']))
         self.assertEqual(upload(other,{'account_tag':'A'*64}).status_code,200)
         with server.app.app_context():
-            self.assertEqual(server.db().execute('select count(*) from snapshots').fetchone()[0],2)
+            self.assertEqual(server.db().execute('select count(*) from scoped_snapshots').fetchone()[0],2)
 
-    def test_legacy_database_source_migration(self):
+    def test_only_admin_device_can_pin_a_fresh_scope(self):
+        with server.app.app_context(),server.db():
+            server.db().execute('DELETE FROM account_binding')
+        guest=self.device(self.user,'new')
+        anon=server.app.test_client()
+        adm={'Authorization':'Bearer '+self.admin_device['token']}
+        member={'Authorization':'Bearer '+guest['token']}
+        self.assertEqual(self.admin.get('/api/account-scope').status_code,401)
+        self.assertEqual(anon.get('/api/account-scope',headers=member).json,{'account_tag':None,'can_initialize':False})
+        self.assertEqual(anon.get('/api/account-scope',headers=adm).json,{'account_tag':None,'can_initialize':True})
+        self.assertEqual(self.sync(guest,usage=[self.use('early',self.t,50)]).status_code,409)
+        self.assertEqual(anon.post('/api/account-scope',headers=member,json={'account_tag':self.tag}).status_code,403)
+        self.assertEqual(anon.post('/api/account-scope',headers=adm,json={'account_tag':'bad'}).status_code,400)
+        def pin(tag):
+            return server.app.test_client().post('/api/account-scope',headers=adm,json={'account_tag':tag})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies=list(pool.map(pin,[self.tag,'b'*64]))
+        self.assertEqual(sorted(r.status_code for r in replies),[200,409])
+        expected=next(r.json for r in replies if r.status_code==200)
+        self.assertFalse(expected['can_initialize'])
+        self.assertEqual(pin(expected['account_tag']).json,expected)
+        self.assertEqual(anon.get('/api/account-scope',headers=member).json,expected)
+        self.admin.post('/api/revoke',json={'device_id':guest['device_id']})
+        self.assertEqual(anon.get('/api/account-scope',headers=member).status_code,401)
+
+    def test_unscoped_history_is_preserved_but_only_a_verified_replay_counts(self):
+        dev=self.device(self.user,'old')
         with server.app.app_context():
             store=server.db()
-            store.execute('DROP TABLE snapshots')
-            store.execute('CREATE TABLE snapshots(ts,minutes,used,reset,PRIMARY KEY(minutes,ts,reset,used))')
-            store.execute('INSERT INTO snapshots VALUES(?,?,?,?)',(self.t,300,11,self.t+9000))
+            # Recreate the last pre-scope layout, including its existing account pin.
+            store.execute('DROP TABLE scoped_usage')
+            store.execute('DROP TABLE scoped_snapshots')
+            store.execute('DROP INDEX account_binding_tag')
+            store.execute('CREATE TABLE snapshots(ts,minutes,used,reset,source,PRIMARY KEY(minutes,ts,reset,used))')
+            store.execute('INSERT INTO snapshots VALUES(?,?,?,?,?)',(self.t,300,91,self.t+9000,'live'))
+            store.execute('CREATE TABLE usage(id TEXT PRIMARY KEY,device_id,ts,input,cached,output,model)')
+            store.execute('INSERT INTO usage VALUES(?,?,?,?,?,?,?)',('replay',dev['device_id'],self.t-30,5000,0,1,'foreign-model'))
             store.commit()
             server.initialize()
             server.initialize()
+            self.assertEqual(server.pinned_account(),self.tag)
         dash = self.user.get('/api/dashboard').json
-        self.assertEqual(dash['windows']['short']['source'],'log')
-        self.assertEqual(dash['history'][0]['source'],'log')
+        self.assertIsNone(dash['cycle'])
+        self.assertEqual(dash['history'],[])
+        self.assertTrue(all(m['periods']['all']==0 for m in dash['members']))
+        for _ in range(2):
+            self.assertEqual(self.sync(dev,[dict(self.use('replay',self.t-30,50),model='gpt-5')],
+                                [self.snap(self.t-60,self.t+9000,0),self.snap(self.t,self.t+9000,10)]).status_code,200)
+        dash=self.user.get('/api/dashboard').json
+        guest=next(m for m in dash['members'] if m['id']==self.guestid)
+        self.assertEqual(guest['periods']['all'],50)
+        self.assertEqual([r['model'] for r in guest['cycle']['models']],['gpt-5'])
+        self.assertEqual({r['used'] for r in dash['history']},{0,10})
+        with server.app.app_context():
+            self.assertEqual(server.db().execute('SELECT input,model FROM usage').fetchone()[:],(5000,'foreign-model'))
+            self.assertEqual(server.db().execute('SELECT used,source FROM snapshots').fetchone()[:],(91,'live'))
+            self.assertEqual(server.db().execute('SELECT account_tag FROM scoped_usage').fetchone()[0],self.tag)
 
     def test_device_login_reopen_and_revoke(self):
         browser = server.app.test_client()
@@ -373,7 +446,7 @@ class UsageServiceTest(unittest.TestCase):
                 server.initialize()
                 server.initialize()
             browser=server.app.test_client()
-            self.assertEqual(self.sync({'token':'old-token'}).status_code,200)
+            self.assertEqual(browser.post('/api/sync',json={},headers={'Authorization':'Bearer old-token'}).status_code,200)
             self.assertEqual(browser.post('/api/enroll-device',
                              json={'code':'invite','device_name':'work','name':'new guest'}).json['username'],'new guest')
             self.assertIsNotNone(browser.post('/api/pair',json={'code':'pair','name':'home'}).json['token'])

@@ -139,7 +139,8 @@ def install(source, server, codex_home):
     collector = source / "collector.py"
     if not collector.is_file() and source.name == "macos" and source.parent.name == "client":
         collector = source.parent / "collector.py"
-    files = {"collector.py": collector, "mac_setup.py": source / "mac_setup.py", "run.sh": source / "run.sh"}
+    files = {"collector.py": collector, "updater.py": collector.with_name("updater.py"),
+             "mac_setup.py": source / "mac_setup.py", "run.sh": source / "run.sh"}
     for name in LAUNCHERS:
         filename = name + ".command"
         files[filename] = source / filename
@@ -157,10 +158,10 @@ def install(source, server, codex_home):
     ca = ca_bundle()
     write(ROOT / "python-path", (sys.executable + "\n").encode())
     write(ROOT / "ca-path", (str(ca) + "\n").encode())
-    for name in ("collector.py", "mac_setup.py", "run.sh"):
+    for name in ("collector.py", "updater.py", "mac_setup.py", "run.sh"):
         write(ROOT / name, files[name].read_bytes())
     if not settings.exists():
-        command = [sys.executable, "-I", str(ROOT / "collector.py"), "pair", "--server", server]
+        command = [sys.executable, "-I", str(ROOT / "updater.py"), "pair", "--server", server]
         if codex_home:
             command.extend(["--codex-home", codex_home])
         pairing = subprocess.run(command, env=dict(os.environ, SSL_CERT_FILE=str(ca)))
@@ -169,6 +170,12 @@ def install(source, server, codex_home):
     for name in LAUNCHERS:
         filename = name + ".command"
         write(SHORTCUTS / filename, (source / filename).read_bytes(), 0o700)
+    # The first administrator confirms the shared Codex login in Terminal.
+    # Later installs find the server's pinned account without asking again.
+    scope = subprocess.run([sys.executable, "-I", str(ROOT / "updater.py"), "bind-account"],
+                           env=dict(os.environ, SSL_CERT_FILE=str(ca)))
+    if scope.returncode:
+        print("共用账号尚未确认。管理员可登录共用账号后再次运行安装。")
     configure_agent()
     print(f"同步间隔为 15 分钟。启动看板和确认登录可在 Finder 中打开 {SHORTCUTS}。")
 
@@ -187,13 +194,19 @@ def uninstall():
     if DATA.is_symlink() or SHORTCUTS.is_symlink():
         raise RuntimeError("本机数据或快捷方式目录指向了其他位置，请先检查此链接。")
     stop()
-    subprocess.run([sys.executable, "-I", str(ROOT / "collector.py"), "forget-local"], check=True)
+    subprocess.run([sys.executable, "-I", str(ROOT / "updater.py"), "forget-local"], check=True)
     for name in ("queue.sqlite3", "queue.sqlite3-wal", "queue.sqlite3-shm", "queue.sqlite3-journal",
                  "sync.log", "sync.log.1", "sync.lock"):
         (DATA / name).unlink(missing_ok=True)
     for name in LAUNCHERS:
         (SHORTCUTS / (name + ".command")).unlink(missing_ok=True)
-    for name in ("collector.py", "mac_setup.py", "run.sh", "ca-path", "python-path"):
+    for file in DATA.glob("queue-v2-*.sqlite3*"):
+        if re.fullmatch(r"queue-v2-[a-f0-9]{64}\.sqlite3(?:-wal|-shm|-journal)?",file.name):
+            file.unlink(missing_ok=True)
+    update_cache = DATA / "collector-updates"
+    if update_cache.is_dir() and not update_cache.is_symlink():
+        shutil.rmtree(update_cache)
+    for name in ("collector.py", "updater.py", "mac_setup.py", "run.sh", "ca-path", "python-path"):
         (ROOT / name).unlink(missing_ok=True)
     # Only the private interpreter directory created by install.sh is eligible for removal.
     runtimes = ROOT / "runtimes"

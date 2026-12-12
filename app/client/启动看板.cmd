@@ -6,7 +6,7 @@ if not exist "%syncroot%\venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-"%syncroot%\venv\Scripts\python.exe" "%syncroot%\collector.py" open
+"%syncroot%\venv\Scripts\python.exe" -I "%syncroot%\updater.py" open
 if errorlevel 1 (
     pause
     exit /b 1

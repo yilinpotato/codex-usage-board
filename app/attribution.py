@@ -8,10 +8,10 @@ def interval_samples(db, minutes, as_of):
     """Disjoint intervals ending before the report, each within one upstream window."""
     since = as_of - 28 * 86400
     observations = db.execute("""
-        SELECT ts, reset, used FROM snapshots WHERE minutes=? AND ts>=? AND ts<?
+        SELECT ts, reset, used FROM scoped_snapshots WHERE minutes=? AND ts>=? AND ts<?
         ORDER BY ts,(source='live') DESC,reset DESC,used DESC""", (minutes,since,as_of))
     usage = iter(db.execute("""
-        SELECT ts,model,input+output AS n FROM usage WHERE ts>=? AND ts<?
+        SELECT ts,model,input+output AS n FROM scoped_usage WHERE ts>=? AND ts<?
         ORDER BY ts""", (since,as_of)))
     event = next(usage,None)
     result = deque(maxlen=1200)
@@ -97,7 +97,7 @@ def allocate(db, minutes, covered, observed, start, end, distributable):
     totals = list(db.execute("""
         SELECT device_id,model,SUM(input+output) tokens,
                SUM(CASE WHEN ts>=? AND ts<=? THEN input+output ELSE 0 END) covered
-        FROM usage WHERE ts>=? AND ts<? GROUP BY device_id,model""",
+        FROM scoped_usage WHERE ts>=? AND ts<? GROUP BY device_id,model""",
         (covered,observed,start,end)))
     samples = interval_samples(db,minutes,observed) if any(r['model'] for r in totals) else ()
     weights = model_weights(samples,observed)

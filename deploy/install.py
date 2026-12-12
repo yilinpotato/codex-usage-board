@@ -15,7 +15,7 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-from package_client import package_all
+from package_client import MANIFEST, UPDATE_FILES, package_all
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -224,27 +224,38 @@ def build(release, url):
             shutil.copyfile(asset,dest)
     (release / "deploy").mkdir()
     shutil.copyfile(REPO / "deploy/first_admin.py", release / "deploy/first_admin.py")
-    archives = package_all(REPO / "app/client", app / "downloads", url)
+    downloads = app / "downloads"
+    old_releases = CURRENT / "app/downloads/releases"
+    if old_releases.is_dir():
+        # A sync may have read the previous manifest just before this deployment.
+        shutil.copytree(old_releases, downloads / "releases")
+    package_all(REPO / "app/client", downloads, url)
     run("/usr/bin/python3", "-m", "venv", release / "venv")
     run(release / "venv/bin/python", "-m", "pip", "install", "--disable-pip-version-check",
         "-r", REPO / "requirements.txt")
     run(release / "venv/bin/python", "-c", "import gunicorn, server", cwd=app)
-    return archives
+    return downloads
 
 
-def health(url, archives=()):
+def health(url, downloads=None):
+    paths = []
+    if downloads is not None:
+        version = json.loads((downloads / MANIFEST).read_bytes())["version"]
+        paths = ["codex-usage-client.zip", "codex-usage-macos.zip", MANIFEST,
+                 *(f"releases/{version}/{name}" for name in UPDATE_FILES)]
     error = None
     for i in range(12):
         try:
             with urlopen(url + "api/me", timeout=5) as response:
                 if response.geturl() != url + "api/me" or json.loads(response.read(1024)) != {"user": None}:
                     raise ValueError("健康检查返回异常")
-            for archive in archives:
-                download = url + "downloads/" + archive.name
+            for relative in paths:
+                path = downloads / relative
+                download = url + "downloads/" + relative
                 with urlopen(download, timeout=10) as response:
                     if (response.geturl() != download
-                            or response.read(archive.stat().st_size + 1) != archive.read_bytes()):
-                        raise ValueError(f"{archive.name} 与本次安装不一致")
+                            or response.read(path.stat().st_size + 1) != path.read_bytes()):
+                        raise ValueError(f"{relative} 与本次安装不一致")
             return
         except (OSError, ValueError) as exc:
             error = exc
@@ -302,7 +313,7 @@ def install(args):
     switched = changed_nginx = changed_hook = False
     was_enabled = subprocess.run(["systemctl","is-enabled","--quiet",UNIT]).returncode == 0
     try:
-        archives = build(release,url)
+        downloads = build(release,url)
         link_current(release)
         switched = True
         write_owned(UNIT_FILE,service(args.port))
@@ -325,7 +336,7 @@ def install(args):
             write_owned(RENEW,hook.encode(),0o755)
             changed_hook = True
             run("systemctl", "enable", "--now", "certbot.timer", "nginx")
-        health(url,archives)
+        health(url,downloads)
         run("systemctl", "enable", UNIT)
         run("runuser", "-u", USER, "--", "env", f"TOKEN_DB={DATA}/stats.sqlite", "PYTHONDONTWRITEBYTECODE=1",
             release / "venv/bin/python", release / "deploy/first_admin.py", args.admin_name)

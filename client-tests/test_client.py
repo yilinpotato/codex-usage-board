@@ -26,16 +26,16 @@ class CollectorTest(unittest.TestCase):
         self.addCleanup(setattr,c,"DATA_DIR",saved_dir)
         if sys.platform == "darwin":
             self.mock_keychain()
-        self.db = c.database()
+        self.db = c.database(c.digest("acct"))
         self.addCleanup(self.db.close)
         self.path = c.DATA_DIR/"sample.jsonl"
         self.t = 1796700000
-        self.header = row("session_meta",self.t,{"id":"one","creator_account_id":"acct"})
+        self.header = row("session_meta",self.t,{"id":"one","creator_account_id":"acct","model_provider":"openai"})
         self.settings = {"since":self.t,"account":c.digest("acct")}
         self.n = {"input_tokens":100,"cached_input_tokens":70,"output_tokens":7,"total_tokens":107}
-        self.limits = {"limit_id":"codex","primary":{"used_percent":5,"window_minutes":10080,"resets_at":self.t+1000}}
-        self.modern = row("token_usage_record",self.t,{"response_id":"request-secret","thread_id":"one","usage": self.n})
-        self.legacy = row("event_msg", self.t+2, {"type":"token_count","rate_limits":self.limits,"info":{"last_token_usage":self.n,"total_token_usage":self.n}})
+        self.limits = {"account_id":"acct","limit_id":"codex","primary":{"used_percent":5,"window_minutes":10080,"resets_at":self.t+1000}}
+        self.modern = row("token_usage_record",self.t,{"account_id":"acct","response_id":"request-secret","thread_id":"one","usage": self.n})
+        self.legacy = row("event_msg", self.t+2, {"type":"token_count","account_id":"acct","rate_limits":self.limits,"info":{"last_token_usage":dict(self.n,account_id="acct"),"total_token_usage":self.n}})
 
     def mock_keychain(self):
         values = {}
@@ -59,12 +59,12 @@ class CollectorTest(unittest.TestCase):
         self.scan();self.scan()
         self.assertEqual(self.counts(),{"usage":1,"snapshots":1})
         data,=self.db.execute("select data from outbox where kind='usage'").fetchone()
-        self.assertEqual(set(json.loads(data)),{"ts","id","input","output","cached"})
+        self.assertEqual(set(json.loads(data)),{"account_tag","ts","id","input","output","cached"})
         self.assertNotIn("request-secret",data)
 
     def test_request_model_and_matched_turn_context(self):
         def req(key,turn,model=None):
-            item={"response_id":key,"turn_id":turn,"usage":self.n}
+            item={"account_id":"acct","response_id":key,"turn_id":turn,"usage":self.n}
             if model:
                 item["model"]=model
             return row("token_usage_record",self.t,item)
@@ -78,28 +78,27 @@ class CollectorTest(unittest.TestCase):
         models=[json.loads(row[0]).get("model") for row in self.db.execute("SELECT data FROM outbox ORDER BY rowid")]
         self.assertEqual(models,["gpt-6.2-astra","gpt-6.2-sol",None,"gpt-6-luna",None])
 
-    def test_version_zero_replay_enriches_pending_row_and_resends_acknowledged_ids(self):
+    def test_legacy_queue_is_quarantined_and_retained_proven_rows_are_replayed(self):
+        import contextlib
+        oldpath = c.DATA_DIR / "queue.sqlite3"
+        with contextlib.closing(sqlite3.connect(oldpath)) as old:
+            old.executescript("""CREATE TABLE outbox(kind TEXT, id TEXT, data TEXT);
+                CREATE TABLE checkpoints(path TEXT,offset INTEGER); PRAGMA user_version=1;
+                INSERT INTO outbox VALUES('usage','unknown','{"input":222}');
+                INSERT INTO checkpoints VALUES('legacy',55555);""")
         ctx=row("turn_context",self.t,{"turn_id":"turn","model":"gpt-6.2-sol"})
         self.path.write_bytes(self.header+ctx+self.modern+self.modern.replace(b"request-secret",b"another"))
         self.scan()
-        original=dict(self.db.execute("SELECT id,json_extract(data,'$.ts') FROM outbox"))
-        self.db.execute("DELETE FROM outbox WHERE id=?",(c.digest("req:another"),))
-        self.db.execute("UPDATE outbox SET data=json_remove(data,'$.model')")
-        self.db.execute("PRAGMA user_version=0")
-        self.db.commit()
-        with c.database() as upgraded:
-            self.assertEqual(upgraded.execute("SELECT count(*) FROM outbox").fetchone()[0],1)
-        upgraded.close()
-        self.scan()
-        new=dict(self.db.execute("SELECT id,json_extract(data,'$.ts') FROM outbox"))
-        self.assertEqual(new,original)
+        self.assertEqual([x[0] for x in self.db.execute("SELECT id FROM outbox ORDER BY rowid")],
+                         [c.digest("req:request-secret"), c.digest("req:another")])
         self.assertEqual(self.db.execute("SELECT DISTINCT json_extract(data,'$.model') FROM outbox").fetchall(),[("gpt-6.2-sol",)])
         self.db.execute("DELETE FROM outbox")
         self.db.commit()
-        with c.database() as upgraded:
+        with contextlib.closing(c.database(c.digest("acct"))) as upgraded:
             c.scan_file(upgraded,self.path,self.settings)
             self.assertEqual(upgraded.execute("SELECT count(*) FROM outbox").fetchone()[0],0)
-        upgraded.close()
+        with contextlib.closing(sqlite3.connect(oldpath)) as old:
+            self.assertEqual(old.execute("SELECT id FROM outbox").fetchall(), [("unknown",)])
     def test_partial_tail_retries(self):
         self.path.write_bytes(self.header+self.modern[:-2])
         self.scan();self.assertEqual(self.counts(),{})
@@ -119,6 +118,131 @@ class CollectorTest(unittest.TestCase):
         self.settings.update(account=c.digest("acct"),since=self.t+100)
         self.scan()
         self.assertEqual(self.counts(),{})
+
+    def test_same_session_switches_accounts_and_missing_provenance_is_skipped(self):
+        def req(name, **fields):
+            return row("token_usage_record", self.t, {"response_id":name, "thread_id":"one",
+                       "usage":self.n, **fields})
+        self.settings["include_unscoped"] = True  # old setting cannot relax the scope
+        self.path.write_bytes(self.header + req("foreign",account_id="other") + req("unknown")
+                              + req("conflict",chatgpt_account_id="acct",account_id="other")
+                              + req("api-key",account_id="acct",auth_mode="apikey")
+                              + req("target",account_id="acct"))
+        self.scan()
+        self.assertEqual(self.db.execute("SELECT id FROM outbox").fetchall(), [(c.digest("req:target"),)])
+        foreign_header = row("session_meta",self.t,{"id":"one","creator_account_id":"other","model_provider":"openai"})
+        second = c.DATA_DIR/"resumed.jsonl"
+        second.write_bytes(foreign_header + req("still-target",account_id="acct") + req("still-unknown"))
+        self.scan(second)
+        self.assertEqual({x[0] for x in self.db.execute("SELECT id FROM outbox")},
+                         {c.digest("req:target"), c.digest("req:still-target")})
+
+    def test_admin_only_explicitly_confirmed_live_workspace_can_pin(self):
+        url = {"home":str(c.DATA_DIR)}
+        tag = c.digest("designated")
+        with patch.object(c, "post", return_value={"account_tag":None,"can_initialize":False}) as post, \
+                patch.object(c, "local_identity") as identity, patch("builtins.input") as confirm:
+            self.assertIsNone(c.shared_scope(url))
+            identity.assert_not_called()
+            confirm.assert_not_called()
+            post.assert_called_once_with(url, "api/account-scope", None)
+        with patch.object(c, "post") as post, patch.object(c, "local_identity") as identity, \
+                patch.object(c.sys, "stdin") as stdin, patch.object(c.sys, "stdout") as stdout, \
+                patch("builtins.input", return_value="确认"):
+            stdin.isatty.return_value = stdout.isatty.return_value = True
+            post.return_value = {"account_tag":None,"can_initialize":True}
+            identity.side_effect = [("designated","demo@example.test"), ("switched",None)]
+            with self.assertRaisesRegex(RuntimeError, "切换"):
+                c.shared_scope(url)
+            post.assert_called_once()
+            post.reset_mock()
+            identity.side_effect = [("designated",None),("designated",None)]
+            post.side_effect = [{"account_tag":None,"can_initialize":True},{"account_tag":tag,"can_initialize":False}]
+            self.assertEqual(c.shared_scope(url),tag)
+            self.assertEqual(post.call_args.args,(url,"api/account-scope",{"account_tag":tag}))
+
+    def test_v2_batch_ignores_old_binding_and_foreign_or_untagged_rows(self):
+        url = "https://example.test/"
+        config = c.DATA_DIR/"device.json"
+        config.write_text(json.dumps({"server":url, "account":c.digest("old"), "include_unscoped":True,
+                                      "credential":c.base64.b64encode(b"unused").decode(), "home":str(c.DATA_DIR), "since":0}))
+        proven = dict(id="proof",ts=self.t,input=5,cached=2,output=4,account_tag=c.digest("acct"))
+        with self.db:
+            for name, val in (("allowed", proven), ("foreign",dict(proven,account_tag=c.digest("other"))),
+                              ("unknown",{"id":"missing"})):
+                c.queue(self.db,"usage",name,val)
+        requests = []
+        def sink(settings, route, payload):
+            requests.append((route,payload))
+            return {"account_tag":c.digest("acct")} if route=="api/account-scope" else {"ok":True}
+        with patch.object(c, "SETTINGS", config), patch.object(c, "post", side_effect=sink), \
+                patch.object(c, "fetch_live", return_value=("other", [])):
+            c.run_sync()
+        self.assertEqual(requests,[("api/account-scope",None), ("api/sync", {
+            "account_tag":c.digest("acct"),"scope_version":2,"account_status":"other","usage":[proven],"snapshots":[]})])
+        self.assertEqual({x[0] for x in self.db.execute("SELECT id FROM outbox")}, {"foreign","unknown"})
+
+    def test_legacy_usage_and_snapshot_must_prove_their_own_account(self):
+        unscoped = dict(self.limits)
+        unscoped.pop("account_id")
+        base = {"type":"token_count","info":{"last_token_usage":self.n,"total_token_usage":self.n}}
+        proven_info = dict(base["info"],last_token_usage=dict(self.n,account_id="acct"))
+        self.path.write_bytes(self.header + row("event_msg",self.t,dict(base,rate_limits=unscoped))
+                              + row("event_msg",self.t+1,dict(base,account_id="other",rate_limits=self.limits))
+                              + row("event_msg",self.t+2,dict(base,account_id="acct",rate_limits=unscoped))
+                              + row("event_msg",self.t+3,dict(base,account_id="acct",info=proven_info,rate_limits=unscoped)))
+        self.scan()
+        self.assertEqual(self.counts(),{"usage":1})
+        self.assertEqual(json.loads(self.db.execute("SELECT data FROM outbox").fetchone()[0])["ts"], self.t+3)
+
+    def test_first_party_request_rejects_conflicting_and_unknown_providers(self):
+        def totals(header, event, *, turn=None):
+            event = {"response_id":"request", "account_id":"acct", "usage":self.n, **event}
+            context = row("turn_context",self.t,{"turn_id":"x", **turn}) if turn else b""
+            self.path.write_bytes(row("session_meta",self.t,{"id":"one", **header})+context+
+                                  row("token_usage_record",self.t,dict(event,turn_id="x")))
+            self.db.execute("DELETE FROM checkpoints")
+            self.db.execute("DELETE FROM outbox")
+            self.scan()
+            return self.counts()
+        self.assertEqual(totals({}, {}),{})
+        self.assertEqual(totals({"model_provider":"custom"},{"provider":"openai"},turn={"provider":"openai"}),{})
+        self.assertEqual(totals({"model_provider":"openai"},{},turn={"provider":"custom"}),{})
+        self.assertEqual(totals({"model_provider":"openai"},{"usage":dict(self.n,providerId="private")}),{})
+        self.assertEqual(totals({"model_provider":"openai"},{"usage":dict(self.n,accountId="other")}),{})
+        self.assertEqual(totals({"model_provider":"openai"},{"authMode":"apiKey"}),{})
+        self.assertEqual(totals({},{"provider":"openai"}),{"usage":1})
+
+    def test_status_for_signed_out_other_unavailable_and_shared(self):
+        cases = [
+            ({"account":None}, "signed_out"),
+            ({}, "unavailable"),
+            ({"account":{"type":"chatgpt"}}, "unavailable"),
+            ({"account":{"type":"apiKey"}}, "other"),
+            ({"account":{"type":"chatgpt"}, "workspaceRouting":{"chatgptAccountId":"different"}}, "other"),
+        ]
+        for response, status in cases:
+            def rpc(number,method,params):
+                self.assertEqual(method,"account/read")
+                return response
+            with self.subTest(status=status):
+                self.assertEqual(c.live_data(rpc,c.digest("acct"),lambda:self.t),(status,[]))
+        reply={"account":{"type":"chatgpt","email":"example@personal.test"},
+               "workspaceRouting":{"chatgptAccountId":"acct"}}
+        kind, identity, mask=c.read_identity(lambda *args:reply)
+        self.assertEqual(mask,"e***@p***")
+        self.assertEqual(c.identity_status(kind,identity,None),"unavailable")
+        self.assertEqual(c.identity_status(kind,identity,c.digest("acct")),"shared")
+
+    def test_live_quota_missing_account_and_gateway_and_switch_are_skipped(self):
+        account = {"account":{"type":"chatgpt"}, "workspaceRouting":{"chatgptAccountId":"acct"}}
+        limit = {"rateLimits":{"limitId":"codex","primary":{
+            "windowDurationMins":300,"usedPercent":4,"resetsAt":self.t+600}}}
+        for provider, snapshot in ((None, limit), (None, dict(limit,accountId="other")),
+                                   ("third-party",dict(limit,accountId="acct"))):
+            answers = {"account/read":account,"config/read":{"config":{"model_provider":provider}},
+                       "account/rateLimits/read":snapshot}
+            self.assertEqual(c.live_data(lambda n,m,p: answers[m],c.digest("acct"),lambda:self.t),("shared",[]))
     def test_archived_compressed_same_request(self):
         try:
             from compression import zstd
@@ -136,13 +260,15 @@ class CollectorTest(unittest.TestCase):
             called.append(method)
             if method=="account/read":
                 return {"account":{"type":"chatgpt"}, "workspaceRouting":{"chatgptAccountId":"shared"}}
+            if method=="config/read":
+                return {"config":{"model_provider":None}}
             return {"accountId":"shared","rateLimitsByLimitId":{
                 "codex":{"primary":{"windowDurationMins":10080,"usedPercent":24,"resetsAt":self.t+200}},
                 "premium":{"primary":{"windowDurationMins":300,"usedPercent":3,"resetsAt":self.t+200}}}}
-        self.assertEqual(c.live_data(rpc,c.digest("another"),lambda:self.t),[])
+        self.assertEqual(c.live_data(rpc,c.digest("another"),lambda:self.t),("other", []))
         self.assertEqual(called,["account/read"])
-        self.assertEqual(c.live_data(rpc,c.digest("shared"),lambda:self.t),[
-            {"ts":self.t,"window_minutes":10080,"used":24,"reset":self.t+200,"source":"live"}])
+        self.assertEqual(c.live_data(rpc,c.digest("shared"),lambda:self.t),("shared", [
+            {"account_tag":c.digest("shared"),"ts":self.t,"window_minutes":10080,"used":24,"reset":self.t+200,"source":"live"}]))
 
     def test_dashboard_handoff_uses_bound_origin_and_only_one_time_code(self):
         config = self.path.with_suffix(".json")
@@ -298,7 +424,8 @@ class CollectorTest(unittest.TestCase):
         config.write_text(json.dumps(original))
         self.mock_keychain()
         with patch.object(c, "SETTINGS", config), patch.object(c.sys, "platform", "darwin"), \
-                patch.object(c, "post", return_value={"ok":True}) as post:
+                patch.object(c, "post", return_value={"ok":True,"account_tag":c.digest("acct")}) as post, \
+                patch.object(c, "fetch_live", return_value=("unavailable", [])):
             with patch.object(c, "mac_keychain", side_effect=RuntimeError("keychain locked")):
                 with self.assertRaisesRegex(RuntimeError, "locked"):
                     c.run_sync()
@@ -414,8 +541,8 @@ class CollectorTest(unittest.TestCase):
                 return {"account":{"type":"chatgpt"},"workspaceRouting":{"chatgptAccountId":"original"}}
             return {"accountId":"different","rateLimits":{"primary":{
                 "windowDurationMins":300,"usedPercent":4,"resetsAt":self.t+600}}}
-        self.assertEqual(c.live_data(rpc,c.digest("original"),lambda:self.t),[])
-        self.assertEqual(c.live_data(lambda *args: {"account":None},c.digest("original"),lambda:self.t),[])
+        self.assertEqual(c.live_data(rpc,c.digest("original"),lambda:self.t),("shared", []))
+        self.assertEqual(c.live_data(lambda *args: {"account":None},c.digest("original"),lambda:self.t),("signed_out", []))
     @unittest.skipUnless(os.name=="nt","Windows DPAPI")
     def test_protection_roundtrip(self):
         test=b"synthetic";cipher=c.dpapi(test)

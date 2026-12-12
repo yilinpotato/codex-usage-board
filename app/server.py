@@ -40,19 +40,23 @@ CREATE TABLE IF NOT EXISTS codes (
  member_name TEXT);
 CREATE TABLE IF NOT EXISTS devices (
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users, name TEXT NOT NULL,
- secret TEXT UNIQUE NOT NULL, last_sync INTEGER, revoked INTEGER NOT NULL DEFAULT 0, enrollment_code TEXT);
+ secret TEXT UNIQUE NOT NULL, last_sync INTEGER, revoked INTEGER NOT NULL DEFAULT 0, enrollment_code TEXT,
+ account_status TEXT, account_checked_at INTEGER);
 CREATE TABLE IF NOT EXISTS browser_requests (
  ticket TEXT PRIMARY KEY, challenge TEXT UNIQUE NOT NULL, browser TEXT NOT NULL, comparison TEXT NOT NULL,
  expires INTEGER NOT NULL, device_id INTEGER REFERENCES devices);
 CREATE INDEX IF NOT EXISTS browser_requests_expires ON browser_requests(expires);
-CREATE TABLE IF NOT EXISTS usage (
- id TEXT PRIMARY KEY, device_id INTEGER NOT NULL REFERENCES devices, ts INTEGER NOT NULL,
- input INTEGER NOT NULL, cached INTEGER NOT NULL, output INTEGER NOT NULL, model TEXT);
-CREATE INDEX IF NOT EXISTS usage_time ON usage(ts,device_id);
-CREATE TABLE IF NOT EXISTS snapshots (
- ts INTEGER NOT NULL, minutes INTEGER NOT NULL, used REAL NOT NULL, reset INTEGER NOT NULL,
- source TEXT NOT NULL DEFAULT 'log', PRIMARY KEY(minutes,ts,reset,used));
 CREATE TABLE IF NOT EXISTS account_binding (slot INTEGER PRIMARY KEY CHECK (slot=1), tag TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS account_binding_tag ON account_binding(tag);
+CREATE TABLE IF NOT EXISTS scoped_usage (
+ id TEXT PRIMARY KEY, device_id INTEGER NOT NULL REFERENCES devices, ts INTEGER NOT NULL,
+ input INTEGER NOT NULL, cached INTEGER NOT NULL, output INTEGER NOT NULL, model TEXT,
+ account_tag TEXT NOT NULL REFERENCES account_binding(tag));
+CREATE INDEX IF NOT EXISTS scoped_usage_time ON scoped_usage(ts,device_id);
+CREATE TABLE IF NOT EXISTS scoped_snapshots (
+ ts INTEGER NOT NULL, minutes INTEGER NOT NULL, used REAL NOT NULL, reset INTEGER NOT NULL,
+ source TEXT NOT NULL DEFAULT 'log', account_tag TEXT NOT NULL REFERENCES account_binding(tag),
+ PRIMARY KEY(minutes,ts,reset,used));
 CREATE TABLE IF NOT EXISTS attempts (key TEXT PRIMARY KEY, failures INTEGER NOT NULL, first INTEGER NOT NULL);
 """
 
@@ -71,15 +75,10 @@ def close(_):
 
 def initialize():
     db().execute('PRAGMA journal_mode=WAL')
-    db().executescript(SCHEMA)
     with db():
-        db().execute('BEGIN IMMEDIATE')
-        columns = {row['name'] for row in db().execute('PRAGMA table_info(snapshots)')}
-        if 'source' not in columns:
-            db().execute("ALTER TABLE snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'log'")
-        usage_columns = {row['name'] for row in db().execute('PRAGMA table_info(usage)')}
-        if 'model' not in usage_columns:
-            db().execute('ALTER TABLE usage ADD COLUMN model TEXT')
+        # Old usage and snapshots lack per-row account identity, including source='live'.
+        # Leave their tables intact. Only verified replays populate the new scoped tables.
+        db().executescript('BEGIN IMMEDIATE;\n' + SCHEMA)
         session_columns = {row['name'] for row in db().execute('PRAGMA table_info(sessions)')}
         if 'device_id' not in session_columns:
             db().execute('ALTER TABLE sessions ADD COLUMN device_id INTEGER REFERENCES devices')
@@ -92,6 +91,10 @@ def initialize():
         device_columns = {row['name'] for row in db().execute('PRAGMA table_info(devices)')}
         if 'enrollment_code' not in device_columns:
             db().execute('ALTER TABLE devices ADD COLUMN enrollment_code TEXT')
+        if 'account_status' not in device_columns:
+            db().execute('ALTER TABLE devices ADD COLUMN account_status TEXT')
+        if 'account_checked_at' not in device_columns:
+            db().execute('ALTER TABLE devices ADD COLUMN account_checked_at INTEGER')
 
 def now():
     return int(time.time())
@@ -246,7 +249,8 @@ def bearer_device():
     auth = request.headers.get('Authorization','')
     if not auth.startswith('Bearer ') or len(auth)>128:
         fail(401,'设备密钥无效')
-    device = db().execute('SELECT id,user_id FROM devices WHERE secret=? AND revoked=0',
+    device = db().execute('''SELECT d.id,d.user_id,u.admin FROM devices d JOIN users u ON u.id=d.user_id
+                          WHERE d.secret=? AND d.revoked=0''',
                           (digest(auth[7:]),)).fetchone()
     if not device:
         fail(401,'设备未绑定或已撤销')
@@ -475,15 +479,43 @@ def revoke():
 def limits():
     fail(409,'约定上限由已加入的成员平分，成员人数变化时会自动调整','limits_read_only')
 
+def account_digest(value):
+    if not isinstance(value,str) or not re.fullmatch(r'[0-9a-fA-F]{64}',value):
+        fail(400,'账号标识格式无效')
+    return value.lower()
+
+def pinned_account():
+    row = db().execute('SELECT tag FROM account_binding WHERE slot=1').fetchone()
+    return row['tag'] if row is not None else None
+
+@app.route('/api/account-scope',methods=['GET','POST'])
+def account_scope():
+    with db():
+        # Serialize first-time pinning with other pin attempts and device revocation.
+        db().execute('BEGIN IMMEDIATE' if request.method=='POST' else 'BEGIN')
+        device = bearer_device()
+        pin = pinned_account()
+        if request.method=='POST':
+            if not device['admin']:
+                fail(403,'仅管理员的已绑定设备可以确认共享账号')
+            tag = account_digest(body().get('account_tag'))
+            if pin is None:
+                db().execute('INSERT INTO account_binding(slot,tag) VALUES (1,?)',(tag,))
+                pin = tag
+            elif not hmac.compare_digest(pin,tag):
+                fail(409,'看板已经绑定到另一个共享账号')
+        return jsonify(account_tag=pin,can_initialize=pin is None and bool(device['admin']))
+
 @app.post('/api/sync')
 def sync():
     dev = bearer_device()
     data = body()
-    account_tag = data.get('account_tag')
-    if account_tag is not None:
-        if not isinstance(account_tag,str) or not re.fullmatch(r'[a-fA-F0-9]{64}',account_tag):
-            fail(400,'Invalid account tag')
-        account_tag = account_tag.lower()
+    account_tag = account_digest(data['account_tag']) if 'account_tag' in data else None
+    status = data.get('account_status')
+    if 'account_status' in data and status not in ('shared','other','signed_out','unavailable'):
+        fail(400,'账号状态无效')
+    if status == 'shared' and not account_tag:
+        fail(409,'共用账号尚未核实')
     current = now()
     usage = []
     snapshots = []
@@ -491,7 +523,11 @@ def sync():
         rows = data.get(key,[])
         if not isinstance(rows,list) or len(rows)>1500 or any(not isinstance(row,dict) for row in rows):
             fail(400,'上报批次无效')
+        if rows and (type(data.get('scope_version')) is not int or data['scope_version']!=2 or not account_tag):
+            fail(409,'请更新同步客户端并确认共享账号')
         for row in rows:
+            if 'account_tag' not in row or not hmac.compare_digest(account_tag,account_digest(row['account_tag'])):
+                fail(409,'本批记录包含来源不明或其他账号的数据')
             ts = integer(row,'ts',1577836800,current+120)
             if key=='usage':
                 rid = string(row,'id',200)
@@ -503,7 +539,7 @@ def sync():
                     if not isinstance(model,str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_./:+-]{0,127}',model):
                         fail(400,'模型标识无效')
                     model = model.lower()
-                usage.append((rid,dev['id'],ts,inp,cached,out,model))
+                usage.append((rid,dev['id'],ts,inp,cached,out,model,account_tag))
             else:
                 minutes = integer(row,'window_minutes',1,43200)
                 if minutes not in (300,10080):
@@ -515,7 +551,7 @@ def sync():
                 source = row.get('source','log')
                 if source not in ('log','live'):
                     fail(400,'Invalid snapshot source')
-                snapshots.append((ts,minutes,used,reset,source))
+                snapshots.append((ts,minutes,used,reset,source,account_tag))
     with db():
         # Acquire the write lock before accepting an upload following device revocation.
         changed = db().execute('UPDATE devices SET last_sync=? WHERE id=? AND revoked=0',
@@ -523,19 +559,22 @@ def sync():
         if not changed:
             fail(401,'设备已解除绑定')
         if account_tag is not None:
-            db().execute('INSERT OR IGNORE INTO account_binding VALUES (1,?)',(account_tag,))
-            bound = db().execute('SELECT tag FROM account_binding WHERE slot=1').fetchone()[0]
+            bound = pinned_account()
+            if bound is None:
+                fail(409,'请先用管理员设备确认共享账号')
             if not hmac.compare_digest(account_tag,bound):
-                fail(409,'The Codex account differs from the dashboard account')
-        db().executemany('''INSERT INTO usage(id,device_id,ts,input,cached,output,model)
-            VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET model=excluded.model
-            WHERE usage.model IS NULL AND excluded.model IS NOT NULL
-              AND usage.device_id=excluded.device_id AND usage.ts=excluded.ts
-              AND usage.input=excluded.input AND usage.cached=excluded.cached
-              AND usage.output=excluded.output''',usage)
-        db().executemany('''INSERT INTO snapshots(ts,minutes,used,reset,source) VALUES (?,?,?,?,?)
+                fail(409,'采集账号与看板的共享账号不一致')
+        if status is not None:
+            db().execute('UPDATE devices SET account_status=?,account_checked_at=? WHERE id=?',
+                         (status,current,dev['id']))
+        db().executemany('''INSERT INTO scoped_usage AS u(id,device_id,ts,input,cached,output,model,account_tag)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET model=excluded.model
+            WHERE u.model IS NULL AND excluded.model IS NOT NULL AND u.device_id=excluded.device_id
+              AND u.ts=excluded.ts AND u.input=excluded.input AND u.cached=excluded.cached
+              AND u.output=excluded.output''',usage)
+        db().executemany('''INSERT INTO scoped_snapshots AS s(ts,minutes,used,reset,source,account_tag) VALUES (?,?,?,?,?,?)
                          ON CONFLICT(minutes,ts,reset,used) DO UPDATE SET source='live'
-                         WHERE excluded.source='live' AND snapshots.source='log' ''',snapshots)
+                         WHERE excluded.source='live' AND s.source='log' ''',snapshots)
     return jsonify(ok=True)
 
 def periods_for_devices(current):
@@ -548,7 +587,7 @@ def periods_for_devices(current):
             SUM(CASE WHEN ts>=? THEN input+output ELSE 0 END) today,
             SUM(CASE WHEN ts>=? THEN input+output ELSE 0 END) week,
             SUM(CASE WHEN ts>=? THEN input+output ELSE 0 END) month,
-            SUM(input+output) total FROM usage GROUP BY device_id""",boundaries)
+            SUM(input+output) total FROM scoped_usage GROUP BY device_id""",boundaries)
     return {r['device_id']:{'today':r['today'],'week':r['week'],'month':r['month'],'all':r['total']} for r in rows}
 
 def distribution(minutes, current):
@@ -556,26 +595,26 @@ def distribution(minutes, current):
     # another device has observed rollover. Select the furthest reset anchor
     # first, then take the latest observation from that window (allow jitter).
     tolerance = 120
-    latest_ts = db().execute('SELECT max(ts) FROM snapshots WHERE minutes=? AND ts<=?',
+    latest_ts = db().execute('SELECT max(ts) FROM scoped_snapshots WHERE minutes=? AND ts<=?',
                              (minutes,current)).fetchone()[0]
     if latest_ts is None:
         return None, {}
     # Sync validates reset <= ts + duration + 1 day and reset >= ts. Thus an
     # earlier sample cannot contain a later anchor beyond this indexed range.
     earliest = latest_ts - minutes * 60 - 86400
-    anchor = db().execute("""SELECT max(reset) FROM snapshots WHERE minutes=? AND ts BETWEEN ? AND ?""",
+    anchor = db().execute("""SELECT max(reset) FROM scoped_snapshots WHERE minutes=? AND ts BETWEEN ? AND ?""",
                           (minutes,earliest,latest_ts)).fetchone()[0]
-    latest = db().execute("""SELECT * FROM snapshots WHERE minutes=? AND ts BETWEEN ? AND ?
+    latest = db().execute("""SELECT * FROM scoped_snapshots WHERE minutes=? AND ts BETWEEN ? AND ?
                          AND reset BETWEEN ? AND ? ORDER BY ts DESC,(source='live') DESC,reset DESC,used DESC LIMIT 1""",
                          (minutes,earliest,latest_ts,anchor-tolerance,anchor)).fetchone()
     end = latest['reset']
     nominal = end - minutes * 60
-    first = db().execute("""SELECT * FROM snapshots WHERE minutes=? AND ts BETWEEN ? AND ?
+    first = db().execute("""SELECT * FROM scoped_snapshots WHERE minutes=? AND ts BETWEEN ? AND ?
                          AND reset BETWEEN ? AND ? ORDER BY ts,(source='live') DESC,reset DESC,used DESC LIMIT 1""",
                          (minutes,nominal-tolerance,latest['ts'],anchor-tolerance,anchor)).fetchone() or latest
     # The last previous-window observation prior to the first new one contains
     # the actual boundary. Percent corrections within the same anchor are valid.
-    prior = db().execute("""SELECT reset FROM snapshots WHERE minutes=? AND ts<?
+    prior = db().execute("""SELECT reset FROM scoped_snapshots WHERE minutes=? AND ts<?
                          AND reset BETWEEN ? AND ? ORDER BY ts DESC,reset DESC LIMIT 1""",
                          (minutes,first['ts'],nominal-tolerance,nominal+tolerance)).fetchone()
     normal_rollover = prior is not None and prior['reset'] <= first['ts']+tolerance
@@ -599,7 +638,7 @@ def recent_changes(minutes):
     if minutes is None:
         return []
     # Avoid building a window-function result for a multi-year history on every render.
-    recent = db().execute("""SELECT ts,reset,used,source FROM snapshots WHERE minutes=?
+    recent = db().execute("""SELECT ts,reset,used,source FROM scoped_snapshots WHERE minutes=?
              ORDER BY ts DESC,(source='live') DESC,reset DESC,used DESC LIMIT 6000""",(minutes,)).fetchall()
     prev = None
     group = []
@@ -650,9 +689,11 @@ def dashboard():
             item[k] = {'tokens':0 if available else None, 'pct':0.0 if available else None, 'over':False}
         users[u['id']] = item
         member_models[u['id']] = {}
-    for dev in db().execute('SELECT id,user_id,name,last_sync,revoked FROM devices ORDER BY id'):
+    for dev in db().execute('SELECT id,user_id,name,last_sync,revoked,account_status,account_checked_at FROM devices ORDER BY id'):
         member = users[dev['user_id']]
         item = dict(dev)
+        if not g.user['admin'] and dev['user_id'] != g.user['id']:
+            del item['account_status'], item['account_checked_at']
         item['revoked']=bool(item['revoked'])
         item['periods'] = periods.get(dev['id'],dict.fromkeys(member['periods'],0))
         for k,num in item['periods'].items():

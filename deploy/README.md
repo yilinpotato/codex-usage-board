@@ -36,6 +36,10 @@ sudo python3 deploy/install.py --host board.example.com --existing-proxy --admin
 
 拉取新版后，按原参数再运行安装命令。成员、设备和历史记录保存在 `/var/lib/codex-usage-board/stats.sqlite`。服务状态可用 `systemctl status codex-usage-board` 查看。
 
+首次绑定管理员设备前，先在这台电脑上登录要统计的共用 ChatGPT 账号，再按安装提示确认。已有看板升级后沿用之前绑定的账号。较早版本的成员用量如果缺少扣费账号，升级后将从统计中排除。
+
+Windows 与 Mac 从本看板的 `downloads/collector-release.json` 检查采集器更新。发布修改过的采集器时，递增 `app/client/updater.py` 中的 `BUNDLED_VERSION`，再重新部署。旧版设备首次升级需手动运行新版安装程序。
+
 如果服务器已经运行旧版 `codex-usage.service`，请先用 `systemctl cat codex-usage` 确认原程序目录、虚拟环境及 `TOKEN_DB`。备份原程序和 SQLite 数据库，在数据库副本上用新版 `server.py init` 验证迁移。将新版 `app/server.py`、`app/attribution.py` 和 `app/static/` 放回原程序目录，再用 `python3 deploy/package_client.py https://board.example.com/codex-usage/ --out-dir 原程序目录/downloads` 生成 Windows 与 macOS 下载包。沿用原服务和数据库，重启后检查 `/codex-usage/api/me` 和两个安装包，并用原来的设备登录确认成员还在。
 
 管理员更换电脑且旧设备无法登录时，可以在服务器上重新领取设备邀请码。将「管理员」替换为原成员名称。
