@@ -50,11 +50,11 @@ class UsageServiceTest(unittest.TestCase):
         self.assertEqual(client.post('/api/pair',json={'code':code,'name':name}).status_code,400)
         return info
 
-    def sync(self,dev,usage=(),snapshots=()):
+    def sync(self,dev,usage=(),snapshots=(),**extra):
         return self.admin.post('/api/sync',headers={'Authorization':'Bearer '+dev['token']},
                                json={'account_tag':self.tag,'scope_version':2,
                                      'usage':[dict(row,account_tag=self.tag) for row in usage],
-                                     'snapshots':[dict(row,account_tag=self.tag) for row in snapshots]})
+                                     'snapshots':[dict(row,account_tag=self.tag) for row in snapshots],**extra})
 
     def use(self,rid,ts,tokens):
         return {'id':rid,'ts':ts,'input':tokens-1,'cached':2,'output':1}
@@ -75,6 +75,134 @@ class UsageServiceTest(unittest.TestCase):
 
     def snap(self,ts,reset,used):
         return {'ts':ts,'window_minutes':300,'reset':reset,'used':used}
+
+    def test_live_anchors_are_private_distinct_and_bounded(self):
+        guest=self.device(self.user,'new')
+        def scope():
+            return self.user.get('/api/account-scope',headers={'Authorization':'Bearer '+guest['token']}).json
+        self.assertNotIn('quota_anchors',scope())
+        ends=list(range(self.t+1,self.t+515))
+        rows=[dict(self.snap(self.t,end,10),source='live') for end in ends]
+        rows.extend([dict(rows[-1],used=11),self.snap(self.t,ends[-1]+1,1)])
+        self.assertEqual(self.sync(self.admin_device,snapshots=rows).status_code,200)
+        self.assertEqual(scope(),{'account_tag':self.tag,'can_initialize':False,
+                                 'quota_anchors':[[300,end] for end in reversed(ends[-512:])]})
+        self.assertEqual(self.user.get('/api/account-scope').status_code,401)
+
+    def test_estimate_requires_matching_existing_live_anchor_and_window(self):
+        dev=self.admin_device
+        t=self.t
+        end=t+60
+        anchor=[300,end]
+        row=dict(self.use('estimated',t-10,100),estimate=anchor)
+        sample=self.snap(t-20,end,2)
+        self.assertEqual(self.sync(dev,snapshots=[sample]).status_code,200)
+        live=dict(sample,source='live')
+        # A log sample or a live reading in the very same batch cannot authorize a replay.
+        for snapshots in ([],[live]):
+            self.assertEqual(self.sync(dev,[row],snapshots).status_code,409)
+        self.assertEqual(self.sync(dev,snapshots=[live]).status_code,200)
+        for hint in (None,True,300,[],[300],[300,end,1],{'minutes':300,'reset':end},
+                     [True,end],[300.0,end],[300,float(end)],['300',end],[300,False],
+                     [300,str(end)],[600,end],[300,10**100]):
+            with self.subTest(hint=hint):
+                self.assertEqual(self.sync(dev,[dict(row,estimate=hint)]).status_code,400)
+        for hint in ([300,end+1],[10080,end]):
+            self.assertEqual(self.sync(dev,[self.use('rollback',t,40),dict(row,estimate=hint)],
+                                       collector_version=3).status_code,409)
+        for ts in (end-300*60-1,end):
+            self.assertEqual(self.sync(dev,[dict(row,ts=ts)]).status_code,400)
+        with server.app.app_context():
+            self.assertEqual(server.db().execute('SELECT count(*) FROM scoped_usage').fetchone()[0],0)
+            self.assertIsNone(server.db().execute('SELECT collector_version FROM devices WHERE id=?',
+                              (dev['device_id'],)).fetchone()[0])
+        for ts in (end-300*60,end-1):
+            self.assertEqual(self.sync(dev,[dict(row,id=str(ts),ts=ts)]).status_code,200)
+
+    def test_estimate_totals_replay_and_exact_upgrade(self):
+        a=self.device(self.user,'one')
+        b=self.device(self.user,'two')
+        t=self.t
+        end=t+9000
+        old=end-300*60
+        samples=[dict(self.snap(ts,reset,n),source='live')
+                 for ts,reset,n in [(old-10,old,10),(t-100,end,0),(t,end,15)]]
+        self.assertEqual(self.sync(self.admin_device,snapshots=samples).status_code,200)
+        exact=dict(self.use('A',t-50,100),model='real')
+        estimate=dict(exact,model='guess',estimate=[300,end])
+        history=dict(self.use('history',old-10,60),estimate=[300,old])
+        other=dict(self.use('B',t-40,50),estimate=[300,end])
+        for _ in range(2):
+            self.assertEqual(self.sync(a,[estimate,history],collector_version=3).status_code,200)
+            self.assertEqual(self.sync(b,[other]).status_code,200)
+        def details():
+            guest=next(m for m in self.admin.get('/api/dashboard').json['members'] if m['id']==self.guestid)
+            return guest,next(d for d in guest['devices'] if d['id']==a['device_id'])
+        for dev,bad in [(b,exact),(a,dict(exact,ts=t-51)),(a,dict(exact,input=101)),
+                        (a,dict(exact,cached=1)),(a,dict(exact,output=2))]:
+            self.assertEqual(self.sync(dev,[bad]).status_code,200)
+        guest,device=details()
+        self.assertEqual(guest['cycle']['estimated_tokens'],150)
+        self.assertEqual(guest['cycle']['tokens'],150)
+        self.assertEqual(device['cycle'],{'tokens':100,'estimated_tokens':100,'pct':10})
+        self.assertEqual(device['estimated_tokens_all'],160)
+        self.assertEqual(device['periods']['all'],160)
+        self.assertEqual(device['collector_version'],3)
+        self.assertEqual(self.sync(a,[exact,estimate,exact]).status_code,200)
+        guest,device=details()
+        self.assertEqual(guest['cycle']['estimated_tokens'],50)
+        self.assertEqual(guest['cycle']['tokens'],150)
+        self.assertEqual(device['cycle'],{'tokens':100,'pct':10})
+        self.assertEqual(device['estimated_tokens_all'],60)
+        self.assertEqual(guest['cycle']['models'][0]['model'],'real')
+        with server.app.app_context():
+            self.assertEqual(server.db().execute("""SELECT estimate_minutes,estimate_reset FROM scoped_usage
+                                WHERE id='A'""").fetchone()[:],(None,None))
+
+    def test_early_reset_supersedes_delayed_estimates_but_small_corrections_do_not(self):
+        t=self.t
+        dev=self.admin_device
+        def live(reset):
+            return dict(self.snap(t,reset,5),source='live')
+        def values():
+            owner=next(m for m in self.admin.get('/api/dashboard').json['members'] if m['id']!=self.guestid)
+            return owner['cycle']['tokens'],owner['periods']['all']
+        end=t+2000
+        self.assertEqual(self.sync(dev,snapshots=[live(end),live(end+1)]).status_code,200)
+        row=dict(self.use('delayed',t-100,100),estimate=[300,end])
+        self.assertEqual(self.sync(dev,[row,self.use('exact',t-90,20)]).status_code,200)
+        self.assertEqual(values(),(120,120))
+        self.assertEqual(self.sync(dev,snapshots=[live(t+10000)]).status_code,200)
+        self.assertEqual(self.sync(dev,[dict(row,id='another')]).status_code,200)
+        self.assertEqual(values(),(20,20))
+
+    def test_v2_schema_upgrade_preserves_bindings_usage_and_old_clients(self):
+        dev=self.admin_device
+        t=self.t
+        self.assertEqual(self.sync(dev,[self.use('old',t,100)],[self.snap(t,t+9000,5)]).status_code,200)
+        with server.app.app_context():
+            store=server.db()
+            store.execute('DROP VIEW attributable_usage')
+            for column in ('estimate_minutes','estimate_reset'):
+                store.execute('ALTER TABLE scoped_usage DROP COLUMN '+column)
+            store.execute('ALTER TABLE devices DROP COLUMN collector_version')
+            store.commit()
+            for _ in range(2):
+                server.initialize()
+            self.assertEqual(store.execute('PRAGMA foreign_key_check').fetchall(),[])
+            self.assertEqual(store.execute('SELECT input,estimate_minutes,estimate_reset FROM scoped_usage')
+                             .fetchone()[:],(99,None,None))
+        def details(client):
+            return next(d for m in client.get('/api/dashboard').json['members'] for d in m['devices']
+                        if d['id']==dev['device_id'])
+        for version in (None,True,0,-1,'3',3.0,10**100):
+            self.assertEqual(self.sync(dev,collector_version=version).status_code,400)
+        self.assertEqual(self.sync(dev,collector_version=3).status_code,200)
+        self.assertEqual(self.sync(dev,[self.use('old',t,100),self.use('v2',t,10)]).status_code,200)
+        self.assertEqual(details(self.admin)['collector_version'],3)
+        self.assertNotIn('collector_version',details(self.user))
+        self.assertNotIn('estimated_tokens_all',details(self.admin))
+        self.assertEqual(details(self.admin)['periods']['all'],110)
 
     def test_access_idempotence_and_attribution(self):
         a=self.device(self.admin,'desktop')
@@ -302,6 +430,7 @@ class UsageServiceTest(unittest.TestCase):
         with server.app.app_context():
             store=server.db()
             # Recreate the last pre-scope layout, including its existing account pin.
+            store.execute('DROP VIEW attributable_usage')
             store.execute('DROP TABLE scoped_usage')
             store.execute('DROP TABLE scoped_snapshots')
             store.execute('DROP INDEX account_binding_tag')

@@ -2,11 +2,13 @@ import json
 import io
 import os
 import sqlite3
+import ssl
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/client"))
 import collector as c
@@ -161,6 +163,105 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(c.shared_scope(url),tag)
             self.assertEqual(post.call_args.args,(url,"api/account-scope",{"account_tag":tag}))
 
+    def estimate_pair(self, name="private-response", delay=1, req=None, event=None, counts=None, limits=None):
+        request = dict(response_id=name, thread_id="one", turn_id="turn", usage=self.n, model="gpt-6.3-astra")
+        request.update(req or {})
+        rate = dict(limit_id="codex",primary=dict(self.limits["primary"]))
+        rate.update(limits or {})
+        reply = dict(type="token_count", info={"last_token_usage":counts or self.n}, rate_limits=rate)
+        reply.update(event or {})
+        return row("token_usage_record",self.t,request), row("event_msg",self.t+delay,reply)
+
+    def test_replay_v2_and_wait_for_an_independently_verified_reset(self):
+        req, event = self.estimate_pair()
+        self.path.write_bytes(self.header + req + row("response_item",self.t,{"unrelated":True}) + event)
+        stat = self.path.stat()
+        with self.db:
+            self.db.execute("INSERT INTO checkpoints VALUES(?,?,?,?,?)",
+                (str(self.path),stat.st_size,stat.st_mtime_ns,stat.st_size,'{"modern":true,"last_total":0}'))
+        self.scan()
+        self.assertEqual(self.counts(),{})
+        self.settings["quota_anchors"] = {(10080,self.t+1001)}
+        self.scan()
+        self.assertEqual(self.counts(),{})
+        # A second verified sample with one second of jitter must not invalidate the exact match.
+        self.settings["quota_anchors"] = {(10080,self.t+1000), (10080,self.t+1001)}
+        self.scan()
+        data, = self.db.execute("SELECT data FROM outbox").fetchone()
+        self.assertEqual(json.loads(data),dict(account_tag=self.settings["account"],
+            id=c.digest("req:private-response"),ts=self.t,input=100,cached=70,output=7,
+            model="gpt-6.3-astra",estimate=[10080,self.t+1000]))
+        self.db.execute("DELETE FROM outbox")
+        self.scan()
+        self.assertEqual(self.counts(),{})
+
+    def test_only_adjacent_unambiguous_shared_requests_are_estimated(self):
+        self.settings["quota_anchors"] = {(10080,self.t+1000)}
+        a,b = self.estimate_pair()
+        invalid = [self.header.replace(b"acct",b"else")+a+b, self.header.replace(b"openai",b"other")+a+b,
+                   self.header+a+row("event_msg",self.t,{"type":"task_started","turn_id":"next"})+b,
+                   self.header+a+row("turn_context", self.t,{"turn_id":"next"})+b,
+                   self.header+a+row("event_msg",self.t,{"type":"token_count"})+b]
+        for case in (dict(req={"account_id":"other"}), dict(req={"thread_id":"parent"}),
+                     dict(req={"usage":dict(self.n,auth_mode="apikey")}),dict(req={"provider":"gateway"}),
+                     dict(counts=dict(self.n,cached_input_tokens=69)),dict(counts=dict(self.n,output_tokens=6)),
+                     dict(counts=dict(self.n,input_tokens=99)),dict(event={"turn_id":"different"}),
+                     dict(event={"response_id":"unrelated"}),dict(event={"account_id":"other"}),
+                     dict(event={"model_provider":"other"}),dict(counts=dict(self.n,account_id="other")),
+                     dict(limits={"account_id":"other"}), dict(limits={"limit_id":"spark"}),
+                     dict(limits={"primary":dict(self.limits["primary"],resets_at=self.t+999)}),
+                     dict(limits={"secondary":{"window_minutes":300,"resets_at":self.t+800}}),
+                     dict(delay=16), dict(delay=-1)):
+            invalid.append(self.header+b"".join(self.estimate_pair(**case)))
+        for i, payload in enumerate(invalid):
+            path = c.DATA_DIR/f"invalid{i}.jsonl"
+            path.write_bytes(payload)
+            self.scan(path)
+            self.assertEqual(self.counts(),{},f"case {i}")
+        self.settings["quota_anchors"].add((10080,self.t+2000))
+        self.path.write_bytes(self.header+a+b)
+        self.scan()
+        self.assertEqual(self.counts(),{})  # superseded reset
+
+    def test_incremental_split_duplicate_and_direct_evidence_take_precedence(self):
+        self.settings["quota_anchors"] = {(10080,self.t+1000)}
+        a,b = self.estimate_pair()
+        self.path.write_bytes(self.header+a+b[:-2])
+        self.scan()
+        self.assertEqual(self.counts(),{})
+        with self.path.open("ab") as f:
+            f.write(b[-2:]+b)
+        self.scan()
+        self.assertEqual(self.counts(),{"usage":1})
+        self.assertIn("estimate",self.db.execute("SELECT data FROM outbox").fetchone()[0])
+        direct,_ = self.estimate_pair(req={"account_id":"acct"})
+        with self.path.open("ab") as f:
+            f.write(direct+a+b)
+        self.scan()
+        self.assertEqual(self.counts(),{"usage":1})
+        self.assertNotIn("estimate",self.db.execute("SELECT data FROM outbox").fetchone()[0])
+
+    def test_new_window_is_committed_and_checked_before_first_estimate(self):
+        config = dict(home=str(c.DATA_DIR),since=self.t)
+        tag = self.settings["account"]
+        snap = dict(ts=self.t,window_minutes=10080,reset=self.t+1000,source="live",used=8,account_tag=tag)
+        self.path.write_bytes(self.header+b"".join(self.estimate_pair()))
+        actions = []
+        def board(settings,route,payload):
+            actions.append((route,payload))
+            if route == "api/account-scope":
+                return {"account_tag":tag,"quota_anchors":[[10080,self.t+1000]] if len(actions)>1 else []}
+            return {"ok":True}
+        with patch.object(c,"bound_device",return_value=(dict(config,credential=c.KEYCHAIN_MARKER),None)), \
+                patch.object(c,"post",side_effect=board),patch.object(c,"files",return_value=[self.path]), \
+                patch.object(c,"fetch_live",return_value=("shared",[snap])):
+            c.run_sync()
+        self.assertEqual([a[0] for a in actions],["api/account-scope","api/sync"]*2)
+        self.assertEqual(actions[1][1]["usage"],[])
+        self.assertEqual(actions[1][1]["snapshots"],[snap])
+        self.assertEqual(actions[3][1]["usage"][0]["estimate"],[10080,self.t+1000])
+        self.assertEqual(self.counts(),{})
+
     def test_v2_batch_ignores_old_binding_and_foreign_or_untagged_rows(self):
         url = "https://example.test/"
         config = c.DATA_DIR/"device.json"
@@ -179,8 +280,74 @@ class CollectorTest(unittest.TestCase):
                 patch.object(c, "fetch_live", return_value=("other", [])):
             c.run_sync()
         self.assertEqual(requests,[("api/account-scope",None), ("api/sync", {
-            "account_tag":c.digest("acct"),"scope_version":2,"account_status":"other","usage":[proven],"snapshots":[]})])
+            "account_tag":c.digest("acct"),"scope_version":2,"collector_version":c.COLLECTOR_VERSION,
+            "account_status":"other","usage":[proven],"snapshots":[]})])
         self.assertEqual({x[0] for x in self.db.execute("SELECT id FROM outbox")}, {"foreign","unknown"})
+
+    def test_one_retry_for_sync_and_scope_read_preserves_payload(self):
+        settings = {"server":"https://example.test/"}
+        for route, body in (("api/sync", {"usage":[{"id":"same"}]}), ("api/account-scope", None)):
+            with self.subTest(route=route), patch.object(c.request, "build_opener") as network, \
+                    patch.object(c.time, "sleep") as sleep:
+                send = network.return_value.open
+                send.side_effect = [c.error.URLError(ssl.SSLEOFError()), io.BytesIO(b'{"ok":true}')]
+                self.assertEqual(c.post(settings, route, body), {"ok":True})
+                first, retry = send.call_args_list
+                self.assertEqual(first.args[0].data, retry.args[0].data)
+                self.assertEqual(first.args[0].full_url, retry.args[0].full_url)
+                self.assertLessEqual(retry.kwargs["timeout"], 15)
+                sleep.assert_called_once()
+                send.reset_mock()
+                send.side_effect = TimeoutError()
+                with self.assertRaises(TimeoutError):
+                    c.post(settings, route, body)
+                self.assertEqual(send.call_count, 2)
+
+    def test_no_replay_for_writes_or_failed_validation(self):
+        settings = {"server":"https://example.test/"}
+        for route in ("api/device-login-code", "api/enroll-device", "api/browser-approve", "api/account-scope"):
+            with self.subTest(route=route), patch.object(c.request, "build_opener") as network:
+                network.return_value.open.side_effect = c.error.URLError(ssl.SSLEOFError())
+                with self.assertRaises(c.error.URLError):
+                    c.post(settings, route, {})
+                network.return_value.open.assert_called_once()
+        for exc, kind in ((c.error.URLError(ssl.SSLCertVerificationError()), c.error.URLError),
+                          (c.error.HTTPError("https://example.test/",409,"",{},io.BytesIO()), RuntimeError)):
+            with self.subTest(error=kind), patch.object(c.request, "build_opener") as network:
+                network.return_value.open.side_effect = exc
+                with self.assertRaises(kind):
+                    c.post(settings, "api/sync", {})
+                network.return_value.open.assert_called_once()
+
+    def test_probe_timeout_rechecks_identity_before_retrying_quota(self):
+        settings = dict(self.settings, home=str(c.DATA_DIR))
+        account = {"account":{"type":"chatgpt"}, "workspaceRouting":{"chatgptAccountId":"acct"}}
+        config = {"config":{"model_provider":"openai"}}
+        for retry_reply, expected in (({"account":None}, "signed_out"),
+                                      ({"account":{"type":"apiKey"}}, "other"),
+                                      (c.queue_module.Empty(), "unavailable")):
+            first = Mock(side_effect=[account, config, c.queue_module.Empty()])
+            retry = Mock(side_effect=[retry_reply])
+            with self.subTest(status=expected), patch.object(c, "codex_executable", return_value="codex"), \
+                    patch.object(c, "app_server", side_effect=[nullcontext(first), nullcontext(retry)]) as start, \
+                    patch.object(c.time, "sleep"):
+                self.assertEqual(c.fetch_live(settings), (expected, []))
+                self.assertEqual(start.call_count, 2)
+                retry.assert_called_once_with(2, "account/read", {"refreshToken":False})
+
+    def test_identity_timeout_retries_once_and_recovers_verified_quota(self):
+        settings = dict(self.settings, home=str(c.DATA_DIR))
+        reply = {"accountId":"acct","rateLimits":{"limitId":"codex","primary":{
+            "windowDurationMins":300,"usedPercent":4,"resetsAt":self.t+600}}}
+        retry = Mock(side_effect=[{"account":{"type":"chatgpt"}, "workspaceRouting":{"chatgptAccountId":"acct"}},
+                                  {"config":{"model_provider":"openai"}}, reply])
+        with patch.object(c, "codex_executable", return_value="codex"), patch.object(c.time, "sleep"), \
+                patch.object(c.time, "time", return_value=self.t), patch.object(c, "app_server") as start:
+            start.side_effect = [c.subprocess.TimeoutExpired("codex", 15), nullcontext(retry)]
+            status, rows = c.fetch_live(settings)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(status, "shared")
+        self.assertEqual(rows[0]["used"], 4)
 
     def test_legacy_usage_and_snapshot_must_prove_their_own_account(self):
         unscoped = dict(self.limits)

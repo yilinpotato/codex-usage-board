@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS codes (
 CREATE TABLE IF NOT EXISTS devices (
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users, name TEXT NOT NULL,
  secret TEXT UNIQUE NOT NULL, last_sync INTEGER, revoked INTEGER NOT NULL DEFAULT 0, enrollment_code TEXT,
- account_status TEXT, account_checked_at INTEGER, kind TEXT NOT NULL DEFAULT 'collector');
+ account_status TEXT, account_checked_at INTEGER, kind TEXT NOT NULL DEFAULT 'collector', collector_version INTEGER);
 CREATE TABLE IF NOT EXISTS browser_requests (
  ticket TEXT PRIMARY KEY, challenge TEXT UNIQUE NOT NULL, browser TEXT NOT NULL, comparison TEXT NOT NULL,
  expires INTEGER NOT NULL, device_id INTEGER REFERENCES devices);
@@ -51,12 +51,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS account_binding_tag ON account_binding(tag);
 CREATE TABLE IF NOT EXISTS scoped_usage (
  id TEXT PRIMARY KEY, device_id INTEGER NOT NULL REFERENCES devices, ts INTEGER NOT NULL,
  input INTEGER NOT NULL, cached INTEGER NOT NULL, output INTEGER NOT NULL, model TEXT,
- account_tag TEXT NOT NULL REFERENCES account_binding(tag));
+ account_tag TEXT NOT NULL REFERENCES account_binding(tag), estimate_minutes INTEGER, estimate_reset INTEGER);
 CREATE INDEX IF NOT EXISTS scoped_usage_time ON scoped_usage(ts,device_id);
 CREATE TABLE IF NOT EXISTS scoped_snapshots (
  ts INTEGER NOT NULL, minutes INTEGER NOT NULL, used REAL NOT NULL, reset INTEGER NOT NULL,
  source TEXT NOT NULL DEFAULT 'log', account_tag TEXT NOT NULL REFERENCES account_binding(tag),
  PRIMARY KEY(minutes,ts,reset,used));
+CREATE INDEX IF NOT EXISTS scoped_live_anchor ON scoped_snapshots(account_tag,reset DESC,minutes) WHERE source='live';
 CREATE TABLE IF NOT EXISTS attempts (key TEXT PRIMARY KEY, failures INTEGER NOT NULL, first INTEGER NOT NULL);
 """
 
@@ -77,7 +78,7 @@ def initialize():
     db().execute('PRAGMA journal_mode=WAL')
     with db():
         # Old usage and snapshots lack per-row account identity, including source='live'.
-        # Leave their tables intact. Only verified replays populate the new scoped tables.
+        # Leave their tables intact. Replays must carry account evidence or a checked estimate.
         db().executescript('BEGIN IMMEDIATE;\n' + SCHEMA)
         session_columns = {row['name'] for row in db().execute('PRAGMA table_info(sessions)')}
         if 'device_id' not in session_columns:
@@ -99,6 +100,21 @@ def initialize():
             db().execute('ALTER TABLE devices ADD COLUMN account_checked_at INTEGER')
         if 'kind' not in device_columns:
             db().execute("ALTER TABLE devices ADD COLUMN kind TEXT NOT NULL DEFAULT 'collector'")
+        if 'collector_version' not in device_columns:
+            db().execute('ALTER TABLE devices ADD COLUMN collector_version INTEGER')
+        usage_columns = {row['name'] for row in db().execute('PRAGMA table_info(scoped_usage)')}
+        if 'estimate_minutes' not in usage_columns:
+            db().execute('ALTER TABLE scoped_usage ADD COLUMN estimate_minutes INTEGER')
+        if 'estimate_reset' not in usage_columns:
+            db().execute('ALTER TABLE scoped_usage ADD COLUMN estimate_reset INTEGER')
+        # A delayed device can deliver an older estimate after an early reset.
+        # Keep its original row for audit but exclude it from all aggregates.
+        # A small correction to a verified reset is not a new quota period.
+        db().execute("""CREATE VIEW IF NOT EXISTS attributable_usage AS
+            SELECT u.* FROM scoped_usage u WHERE u.estimate_minutes IS NULL OR NOT EXISTS (
+                SELECT 1 FROM scoped_snapshots s WHERE s.account_tag=u.account_tag AND s.source='live'
+                    AND s.minutes=u.estimate_minutes AND s.reset>u.estimate_reset+120
+                    AND s.reset<=u.ts+u.estimate_minutes*60)""")
 
 def now():
     return int(time.time())
@@ -574,13 +590,21 @@ def account_scope():
                 pin = tag
             elif not hmac.compare_digest(pin,tag):
                 fail(409,'看板已经绑定到另一个共享账号')
-        return jsonify(account_tag=pin,can_initialize=pin is None and bool(device['admin']))
+        result = dict(account_tag=pin,can_initialize=pin is None and bool(device['admin']))
+        if pin:
+            anchors = db().execute("""SELECT DISTINCT minutes,reset FROM scoped_snapshots
+                        WHERE account_tag=? AND source='live' ORDER BY reset DESC,minutes LIMIT 512""",(pin,))
+            pairs = [list(row) for row in anchors]
+            if pairs:
+                result['quota_anchors'] = pairs
+        return jsonify(result)
 
 @app.post('/api/sync')
 def sync():
     dev = bearer_device()
     data = body()
     account_tag = account_digest(data['account_tag']) if 'account_tag' in data else None
+    version = integer(data,'collector_version',1,2**63-1) if 'collector_version' in data else None
     status = data.get('account_status')
     if 'account_status' in data and status not in ('shared','other','signed_out','unavailable'):
         fail(400,'账号状态无效')
@@ -589,6 +613,7 @@ def sync():
     current = now()
     usage = []
     snapshots = []
+    required_anchors = set()
     for key in ('usage','snapshots'):
         rows = data.get(key,[])
         if not isinstance(rows,list) or len(rows)>1500 or any(not isinstance(row,dict) for row in rows):
@@ -609,7 +634,15 @@ def sync():
                     if not isinstance(model,str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_./:+-]{0,127}',model):
                         fail(400,'模型标识无效')
                     model = model.lower()
-                usage.append((rid,dev['id'],ts,inp,cached,out,model,account_tag))
+                minutes = reset = None
+                if 'estimate' in row:
+                    hint = row['estimate']
+                    if (not isinstance(hint,list) or len(hint)!=2 or any(type(x) is not int for x in hint)
+                            or hint[0] not in (300,10080) or not hint[1]-hint[0]*60 <= ts < hint[1]):
+                        fail(400,'估算记录的额度周期无效')
+                    minutes,reset = hint
+                    required_anchors.add((minutes,reset))
+                usage.append((rid,dev['id'],ts,inp,cached,out,model,account_tag,minutes,reset))
             else:
                 minutes = integer(row,'window_minutes',1,43200)
                 if minutes not in (300,10080):
@@ -624,8 +657,8 @@ def sync():
                 snapshots.append((ts,minutes,used,reset,source,account_tag))
     with db():
         # Acquire the write lock before accepting an upload following device revocation.
-        changed = db().execute('UPDATE devices SET last_sync=? WHERE id=? AND revoked=0',
-                               (current,dev['id'])).rowcount
+        changed = db().execute('''UPDATE devices SET last_sync=?,collector_version=coalesce(?,collector_version)
+                                  WHERE id=? AND revoked=0''',(current,version,dev['id'])).rowcount
         if not changed:
             fail(401,'设备已解除绑定')
         if account_tag is not None:
@@ -634,14 +667,27 @@ def sync():
                 fail(409,'请先用管理员设备确认共享账号')
             if not hmac.compare_digest(account_tag,bound):
                 fail(409,'采集账号与看板的共享账号不一致')
+        # Only previously committed live readings may authorize estimated replays.
+        for minutes,reset in required_anchors:
+            if db().execute("""SELECT 1 FROM scoped_snapshots WHERE account_tag=? AND source='live'
+                            AND minutes=? AND reset=? LIMIT 1""",(account_tag,minutes,reset)).fetchone() is None:
+                fail(409,'缺少与估算记录匹配的共用账号额度快照')
         if status is not None:
             db().execute('UPDATE devices SET account_status=?,account_checked_at=? WHERE id=?',
                          (status,current,dev['id']))
-        db().executemany('''INSERT INTO scoped_usage AS u(id,device_id,ts,input,cached,output,model,account_tag)
-            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET model=excluded.model
-            WHERE u.model IS NULL AND excluded.model IS NOT NULL AND u.device_id=excluded.device_id
+        # A stronger replay may upgrade an estimate, never the opposite. At equal
+        # evidence quality, only fill an absent model without modifying token counts.
+        db().executemany('''INSERT INTO scoped_usage AS u(id,device_id,ts,input,cached,output,model,account_tag,
+                                                          estimate_minutes,estimate_reset)
+            VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                model=coalesce(excluded.model,u.model),
+                estimate_minutes=excluded.estimate_minutes,estimate_reset=excluded.estimate_reset
+            WHERE u.device_id=excluded.device_id AND u.account_tag=excluded.account_tag
               AND u.ts=excluded.ts AND u.input=excluded.input AND u.cached=excluded.cached
-              AND u.output=excluded.output''',usage)
+              AND u.output=excluded.output AND (
+                (u.estimate_minutes IS NOT NULL AND excluded.estimate_minutes IS NULL)
+                OR (u.estimate_minutes IS excluded.estimate_minutes AND u.estimate_reset IS excluded.estimate_reset
+                    AND u.model IS NULL AND excluded.model IS NOT NULL))''',usage)
         db().executemany('''INSERT INTO scoped_snapshots AS s(ts,minutes,used,reset,source,account_tag) VALUES (?,?,?,?,?,?)
                          ON CONFLICT(minutes,ts,reset,used) DO UPDATE SET source='live'
                          WHERE excluded.source='live' AND s.source='log' ''',snapshots)
@@ -657,8 +703,10 @@ def periods_for_devices(current):
             SUM(CASE WHEN ts>=? THEN input+output ELSE 0 END) today,
             SUM(CASE WHEN ts>=? THEN input+output ELSE 0 END) week,
             SUM(CASE WHEN ts>=? THEN input+output ELSE 0 END) month,
-            SUM(input+output) total FROM scoped_usage GROUP BY device_id""",boundaries)
-    return {r['device_id']:{'today':r['today'],'week':r['week'],'month':r['month'],'all':r['total']} for r in rows}
+            SUM(input+output) total,
+            SUM(CASE WHEN estimate_minutes IS NOT NULL THEN input+output ELSE 0 END) estimated
+            FROM attributable_usage GROUP BY device_id""",boundaries)
+    return {r['device_id']:r for r in rows}
 
 def distribution(minutes, current):
     # Devices can continue observing the previous window for a few seconds after
@@ -757,15 +805,19 @@ def dashboard():
             item[k] = {'tokens':0 if available else None, 'pct':0.0 if available else None, 'over':False}
         users[u['id']] = item
         member_models[u['id']] = {}
-    for dev in db().execute("""SELECT id,user_id,name,last_sync,revoked,account_status,account_checked_at,kind
+    for dev in db().execute("""SELECT id,user_id,name,last_sync,revoked,account_status,account_checked_at,kind,collector_version
                                FROM devices WHERE kind='collector' OR (revoked=0 AND (user_id=? OR ?=1))
                                ORDER BY id""",(g.user['id'],g.user['admin'])):
         member = users[dev['user_id']]
         item = dict(dev)
         if not g.user['admin'] and dev['user_id'] != g.user['id']:
-            del item['account_status'], item['account_checked_at']
+            del item['account_status'], item['account_checked_at'], item['collector_version']
         item['revoked']=bool(item['revoked'])
-        item['periods'] = periods.get(dev['id'],dict.fromkeys(member['periods'],0))
+        totals = periods.get(dev['id'])
+        item['periods'] = (dict(today=totals['today'],week=totals['week'],month=totals['month'],all=totals['total'])
+                           if totals else dict.fromkeys(member['periods'],0))
+        if totals and totals['estimated']:
+            item['estimated_tokens_all'] = totals['estimated']
         for k,num in item['periods'].items():
             member['periods'][k] += num
         for k,(window,stats) in results.items():
@@ -778,6 +830,8 @@ def dashboard():
         selected_stats = results[selected][1].get(dev['id'],{}) if selected else {}
         item['cycle'] = {'tokens':item[selected+'_tokens'] if selected else None,
                          'pct':selected_stats.get('pct',0) if selected else None}
+        if selected_stats.get('estimated_tokens'):
+            item['cycle']['estimated_tokens'] = selected_stats['estimated_tokens']
         for row in selected_stats.get('models',()):
             group = member_models[dev['user_id']].setdefault(row['model'],
                        {'model':row['model'],'tokens':0,'pct':0.0})
@@ -791,6 +845,9 @@ def dashboard():
             value = item[k]['pct']
             item[k]['over'] = value is not None and value >= equal_share
         item['cycle'] = dict(item[selected]) if selected else {'pct':None,'tokens':None,'over':False}
+        estimated = sum(d['cycle'].get('estimated_tokens',0) for d in item['devices'])
+        if estimated:
+            item['cycle']['estimated_tokens'] = estimated
         models = sorted(member_models[item['id']].values(),
                         key=lambda row:(-row['tokens'],row['model'] or ''))
         for row in models:

@@ -228,13 +228,20 @@ function overview() {
   return '<div class="stats">'+account+reset+'</div>'+personalNotice()+memberChart();
 }
 
+const attributionHelp='Token 数量来自实际记录。请求没写明扣费账号时，只有会话创建账号、相邻用量和重置时间都吻合，才会估算账号归属。';
+function attributionNote(tokens,estimated) {
+  if(!num(estimated) || estimated<=0)return '';
+  const part=estimated===tokens?'全部':'其中 '+count(estimated)+' Token ';
+  return '<span class="sub" title="'+attributionHelp+'">（'+part+'按记录估算归属）</span>';
+}
 function memberChart() {
   const members=[...state.data.members].sort((a,b)=>Number(b.id===state.user.id)-Number(a.id===state.user.id) || a.name.localeCompare(b.name,'zh'));
   const sum=key=>members.reduce((total,m)=>total+(m.cycle?.tokens>0?m.cycle[key]||0:0),0);
   const quota=sum('pct'),tokens=sum('tokens');
   const useTokens=quota<=0 && tokens>0;
   const total=useTokens?tokens:quota;
-  const basis=useTokens?'按已核实的成员 Token 计算':'按已核实 Token 的折算额度计算';
+  const basis=(useTokens?'按成员 Token 计算':'按折算额度计算')+
+    (sum('estimated_tokens')>0?'<span title="'+attributionHelp+'"> · 含估算归属</span>':'');
   const rows=members.map(m=>{
     const weight=m.cycle?.[useTokens?'tokens':'pct']||0;
     const share=total>0 && m.cycle?.tokens>0?100*weight/total:null;
@@ -243,7 +250,7 @@ function memberChart() {
       '<span class="share-track" aria-hidden="true"><span style="width:'+(num(share)?Math.min(100,share):0)+'%"></span></span><strong>'+percent(share)+'</strong></button>'+
       '<div class="share-detail" id="share-detail-'+m.id+'" hidden></div></div>';
   }).join('');
-  return '<figure class="member-chart"><figcaption class="between wrap"><h2>成员占比</h2><span class="sub">'+(total?basis:'本轮暂无可核实的成员 Token')+'</span></figcaption>'+
+  return '<figure class="member-chart"><figcaption class="between wrap"><h2>成员占比</h2><span class="sub">'+(total?basis:'本轮还没有可分摊的用量')+'</span></figcaption>'+
     '<div class="share-plot">'+rows+'</div></figure>';
 }
 
@@ -251,8 +258,8 @@ function memberDetail(m) {
   const cycle=m.cycle||{}, models=cycle.models||[], devices=(m.devices||[]).filter(d=>d.kind!=='browser');
   const modelRows=models.map(item=>'<tr><td>'+esc(item.model||'未记录模型')+'</td><td>'+count(item.tokens)+'</td><td>'+percent(100*item.token_share)+'</td><td>'+percent(num(cycle.pct)&&cycle.pct>0&&num(item.pct)?100*item.pct/cycle.pct:null)+'</td></tr>').join('');
   const modelTable=models.length?'<table class="detail-table"><thead><tr><th>模型</th><th>Token</th><th>Token 占比</th><th>额度占比¹</th></tr></thead><tbody>'+modelRows+'</tbody></table><p class="sub model-note">¹ 按模型系数估算，占此成员本轮用量。</p>':'<p class="sub">本轮暂无模型用量。</p>';
-  const deviceRows=devices.map(device=>'<li><span>'+esc(device.name)+'</span><span>'+(device.cycle?.tokens>0?count(device.cycle.tokens)+' Token':'暂无可核实用量')+'</span></li>').join('');
-  const usage=cycle.tokens>0?'<p class="detail-total"><strong>'+count(cycle.tokens)+'</strong> Token</p>'+(num(cycle.pct)?'<p class="sub">约占账号总额度 '+percent(cycle.pct)+'</p>':'')+modelTable:'<p class="sub">本轮暂无可核实的 Token。</p>';
+  const deviceRows=devices.map(device=>'<li><span>'+esc(device.name)+'</span><span>'+(device.cycle?.tokens>0?count(device.cycle.tokens)+' Token'+attributionNote(device.cycle.tokens,device.cycle.estimated_tokens):'暂无可归属用量')+'</span></li>').join('');
+  const usage=cycle.tokens>0?'<p class="detail-total"><strong>'+count(cycle.tokens)+'</strong> Token'+attributionNote(cycle.tokens,cycle.estimated_tokens)+'</p>'+(num(cycle.pct)?'<p class="sub">约占账号总额度 '+percent(cycle.pct)+'</p>':'')+modelTable:'<p class="sub">'+(devices.length?'本轮还没有能归到共用账号的用量。':'还没有绑定同步用量的电脑。')+'</p>';
   return '<h3>'+esc(m.name)+'</h3>'+usage+
     (devices.length?'<details class="device-list"><summary>设备明细 · '+count(devices.length)+'</summary><ul>'+deviceRows+'</ul></details>':'');
 }
@@ -311,11 +318,15 @@ function deviceRow(dev,canManage) {
   }
   const active=num(dev.last_sync)&&currentTime()-dev.last_sync<=1800;
   const status=dev.revoked?'已撤销':!dev.last_sync?'待首次同步':active?'同步正常':'同步延迟';
-  const usage=dev.cycle?.tokens>0?'本轮 '+count(dev.cycle.tokens)+' Token'+(num(dev.cycle.pct)?' · 折算占用 '+percent(dev.cycle.pct):''):'本轮暂无可核实的 Token';
-  const lifetime=dev.periods?.all>0?' · 累计已核实 '+count(dev.periods.all)+' Token':'';
+  const usage=dev.cycle?.tokens>0?'本轮 '+count(dev.cycle.tokens)+' Token'+attributionNote(dev.cycle.tokens,dev.cycle.estimated_tokens)+(num(dev.cycle.pct)?' · 折算占用 '+percent(dev.cycle.pct):''):'本轮还没有能归到共用账号的用量';
+  const lifetime=dev.periods?.all>0?'<p class="device-meta">累计 '+count(dev.periods.all)+' Token'+attributionNote(dev.periods.all,dev.estimated_tokens_all)+'</p>':'';
   const accountLabel={shared:'已登录共用账号',other:'正在使用其他账号',signed_out:'未登录 ChatGPT',unavailable:'暂未识别账号'}[dev.account_status];
-  const lastAccount=accountLabel&&!dev.revoked?' · <span title="账号核对时间 '+esc(dt(dev.account_checked_at))+'">'+accountLabel+'</span>':'';
-  return '<div class="managed-device between wrap"><div>'+heading+'<p class="device-meta">'+usage+'</p><span class="sub device-meta">最近同步 '+dt(dev.last_sync)+lastAccount+lifetime+'</span></div>'+
+  const lastAccount=accountLabel&&!dev.revoked?' · <span title="账号核对时间 '+esc(dt(dev.account_checked_at))+'">同步时'+accountLabel+'</span>':'';
+  const version=num(dev.collector_version)?'采集器 v'+dev.collector_version+(dev.collector_version>=3?' · 自动更新':''):'版本暂未上报';
+  const updateHint=edit && !num(dev.collector_version) && dev.last_sync && currentTime()-dev.last_sync>6*3600?
+    '<p class="device-meta">若旧版不支持自动更新，下载新版安装一次即可，原绑定会保留。</p>':'';
+  return '<div class="managed-device between wrap"><div>'+heading+'<p class="device-meta">'+usage+'</p>'+lifetime+
+    '<span class="sub device-meta">最近同步 '+dt(dev.last_sync)+lastAccount+(edit?' · '+version:'')+'</span>'+updateHint+'</div>'+
     '<div class="row wrap"><span class="pill"><i class="dot '+(dev.revoked || !dev.last_sync?'off':active?'':'warn')+'"></i>'+status+'</span>'+rename+remove+'</div></div>';
 }
 function devices() {

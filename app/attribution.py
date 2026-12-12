@@ -11,7 +11,7 @@ def interval_samples(db, minutes, as_of):
         SELECT ts, reset, used FROM scoped_snapshots WHERE minutes=? AND ts>=? AND ts<?
         ORDER BY ts,(source='live') DESC,reset DESC,used DESC""", (minutes,since,as_of))
     usage = iter(db.execute("""
-        SELECT ts,model,input+output AS n FROM scoped_usage WHERE ts>=? AND ts<?
+        SELECT ts,model,input+output AS n FROM attributable_usage WHERE ts>=? AND ts<?
         ORDER BY ts""", (since,as_of)))
     event = next(usage,None)
     result = deque(maxlen=1200)
@@ -96,8 +96,9 @@ def model_weights(samples, as_of):
 def allocate(db, minutes, covered, observed, start, end, distributable):
     totals = list(db.execute("""
         SELECT device_id,model,SUM(input+output) tokens,
-               SUM(CASE WHEN ts>=? AND ts<=? THEN input+output ELSE 0 END) covered
-        FROM scoped_usage WHERE ts>=? AND ts<? GROUP BY device_id,model""",
+               SUM(CASE WHEN ts>=? AND ts<=? THEN input+output ELSE 0 END) covered,
+               SUM(CASE WHEN estimate_minutes IS NOT NULL THEN input+output ELSE 0 END) estimated
+        FROM attributable_usage WHERE ts>=? AND ts<? GROUP BY device_id,model""",
         (covered,observed,start,end)))
     samples = interval_samples(db,minutes,observed) if any(r['model'] for r in totals) else ()
     weights = model_weights(samples,observed)
@@ -107,11 +108,13 @@ def allocate(db, minutes, covered, observed, start, end, distributable):
     models = {}
     learned_tokens = total_covered = 0
     for row in totals:
-        device, name, tokens, counted = row
+        device, name, tokens, counted, estimated = row
         weight = weights.get(name,1.0)
         points = points_per_score*weight*counted
         item = stats.setdefault(device,{'tokens':0,'pct':0.0,'models':[]})
         item['tokens'] += tokens
+        if estimated:
+            item['estimated_tokens'] = item.get('estimated_tokens',0)+estimated
         item['pct'] += points
         item['models'].append({'model':name,'tokens':tokens,'pct':points})
         detail = models.setdefault(name,{'model':name,'tokens':0,'weight':weight,'pct':0.0})

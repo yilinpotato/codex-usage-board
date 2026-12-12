@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-BUNDLED_VERSION = 2
+BUNDLED_VERSION = 3
 FILES = ('collector.py', 'updater.py')
 MAX_SCRIPT = 2 * 1024 * 1024
 MAX_MANIFEST = 4096

@@ -3,6 +3,7 @@ import importlib.util
 from http.client import IncompleteRead
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +31,8 @@ class UpdaterTest(unittest.TestCase):
         self.time = 1234567890
         self.files = {'collector.py': b'import argparse\np=argparse.ArgumentParser(); p.add_argument("action"); p.parse_args()\n',
                       'updater.py': b'# next updater\n'}
+        # Keep upgrade scenarios independent of the current release number.
+        self.updater.BUNDLED_VERSION = 2
         self.publish(3)
         for name, fn in [('download', self.download), ('now', lambda:self.time)]:
             patcher = patch.object(self.updater,name,fn)
@@ -41,7 +44,7 @@ class UpdaterTest(unittest.TestCase):
 
     def publish(self,version):
         self.version = version
-        self.files['updater.py'] = MODULE.read_bytes().replace(b'BUNDLED_VERSION = 2',f'BUNDLED_VERSION = {version}'.encode())
+        self.files['updater.py'] = re.sub(rb'BUNDLED_VERSION = \d+',f'BUNDLED_VERSION = {version}'.encode(),MODULE.read_bytes())
         self.manifest = {'version':version,'files':{
             name:{'sha256':hashlib.sha256(data).hexdigest(),'size':len(data)}
             for name,data in self.files.items()}}
@@ -128,7 +131,7 @@ class UpdaterTest(unittest.TestCase):
         self.data.rename(target)
         self.data = target
         self.choice('sync')
-        (self.bundle/'updater.py').write_bytes(MODULE.read_bytes())
+        (self.bundle/'updater.py').write_bytes(re.sub(rb'BUNDLED_VERSION = \d+',b'BUNDLED_VERSION = 2',MODULE.read_bytes()))
         (self.bundle/'collector.py').write_text('raise SystemExit(33)\n')
         args = ['open', 'multi word arg', '--extra-option']
         result = subprocess.run([sys.executable,'-I',str(self.bundle/'updater.py'),*args],

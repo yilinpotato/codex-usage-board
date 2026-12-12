@@ -36,9 +36,11 @@ sudo python3 deploy/install.py --host board.example.com --existing-proxy --admin
 
 拉取新版后，按原参数再运行安装命令。成员、设备和历史记录保存在 `/var/lib/codex-usage-board/stats.sqlite`。服务状态可用 `systemctl status codex-usage-board` 查看。
 
-首次绑定管理员设备前，先在这台电脑上登录要统计的共用 ChatGPT 账号，再按安装提示确认。已有看板升级后沿用之前绑定的账号。较早版本的成员用量如果缺少扣费账号，升级后将从统计中排除。
+首次绑定管理员设备前，先在这台电脑上登录要统计的共用 ChatGPT 账号，再按安装提示确认。已有看板升级后沿用之前绑定的账号。
 
-Windows 与 Mac 从本看板的 `downloads/collector-release.json` 检查采集器更新。发布修改过的采集器时，递增 `app/client/updater.py` 中的 `BUNDLED_VERSION`，再重新部署。旧版设备首次升级需手动运行新版安装程序。
+Windows 与 Mac 每 6 小时从本看板的 `downloads/collector-release.json` 检查更新。v2 会自动升级到 v3，无需重装或修改 Codex。只有不支持自动更新的旧版需要手动安装一次新版。发布修改过的采集器时，递增 `app/client/updater.py` 中的 `BUNDLED_VERSION`，再重新部署。
+
+升级后可在 **设备接入** 查看上报的版本。v3 补录历史用量时优先看逐次请求的扣费账号。缺少账号时，只有会话由共用账号创建、同一请求相邻两条记录的用量完全相同、重置时间与共用账号实测值一致，才会标为「估算归属」并计入。信息冲突或不足就跳过。无需手动导入旧表。
 
 如果服务器已经运行旧版 `codex-usage.service`，请先用 `systemctl cat codex-usage` 确认原程序目录、虚拟环境及 `TOKEN_DB`。备份原程序和 SQLite 数据库，在数据库副本上用新版 `server.py init` 验证迁移。将新版 `app/server.py`、`app/attribution.py` 和 `app/static/` 放回原程序目录，再用 `python3 deploy/package_client.py https://board.example.com/codex-usage/ --out-dir 原程序目录/downloads` 生成 Windows 与 macOS 下载包。沿用原服务和数据库，重启后检查 `/codex-usage/api/me` 和两个安装包，并用原来的设备登录确认成员还在。
 

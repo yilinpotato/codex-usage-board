@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import sys
 import sqlite3
 import time
@@ -25,6 +26,7 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from datetime import datetime, timezone
 from functools import lru_cache
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib import error, parse, request
 
@@ -33,6 +35,7 @@ DATA_DIR = (Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" and os.getenv("L
 SETTINGS = DATA_DIR / "device.json"
 DEFAULT_HOME = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
 WINDOWS = (300, 10080)
+COLLECTOR_VERSION = 3
 LOG = logging.getLogger("sync")
 KEYCHAIN_MARKER = "macos-keychain:v1"
 MODEL_SLUG = re.compile(
@@ -169,15 +172,31 @@ class ServerError(RuntimeError):
         super().__init__(message)
 
 
+def request_json(url, payload, headers, *, replay_safe):
+    for attempt in range(2):
+        req = request.Request(url, payload, headers)
+        try:
+            with request.build_opener(NoRedirect()).open(req, timeout=10 if attempt else 35) as response:
+                return json.load(response)
+        except (OSError, IncompleteRead) as exc:
+            reason = exc.reason if isinstance(exc, error.URLError) else exc
+            if attempt or not replay_safe or not isinstance(
+                    reason, (ssl.SSLEOFError, ConnectionError, TimeoutError, IncompleteRead)):
+                raise
+            LOG.info("Retrying interrupted board connection (%s)", type(reason).__name__)
+            time.sleep(1)
+
+
 def post(settings, route, body):
-    headers = {"Content-Type": "application/json", "User-Agent": "CodexUsageSync/1"}
+    headers = {"Content-Type": "application/json", "User-Agent": f"CodexUsageSync/{COLLECTOR_VERSION}"}
     if "credential" in settings:
         headers["Authorization"] = "Bearer " + read_protected(settings["credential"], server=settings["server"])
     payload = None if body is None else json.dumps(body, separators=(",", ":")).encode()
-    req = request.Request(settings["server"] + route, payload, headers)
+    # The board deduplicates sync rows. Account pinning, enrollment and login
+    # are writes that must not be replayed when an HTTP response is lost.
+    replay_safe = route == "api/sync" or (route == "api/account-scope" and body is None)
     try:
-        with request.build_opener(NoRedirect()).open(req, timeout=35) as response:
-            return json.load(response)
+        return request_json(settings["server"] + route, payload, headers, replay_safe=replay_safe)
     except error.HTTPError as exc:
         with exc:
             if exc.code == 401 and route in ("api/device-login-code", "api/browser-approve"):
@@ -499,13 +518,17 @@ def database(account):
 
 def queue(db, kind, key, item):
     db.execute("""INSERT INTO outbox VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET
-        data=json_set(outbox.data,'$.model',json_extract(excluded.data,'$.model'))
-        WHERE outbox.kind='usage' AND json_extract(outbox.data,'$.model') IS NULL
-              AND json_extract(excluded.data,'$.model') IS NOT NULL""",
+        data=CASE WHEN json_type(outbox.data,'$.estimate') IS NOT NULL
+                      AND json_type(excluded.data,'$.estimate') IS NULL THEN excluded.data
+                  ELSE json_set(outbox.data,'$.model',json_extract(excluded.data,'$.model')) END
+        WHERE outbox.kind='usage' AND (
+            (json_type(outbox.data,'$.estimate') IS NOT NULL AND json_type(excluded.data,'$.estimate') IS NULL)
+            OR (json_extract(outbox.data,'$.model') IS NULL AND json_extract(excluded.data,'$.model') IS NOT NULL
+                AND json_type(outbox.data,'$.estimate') IS json_type(excluded.data,'$.estimate')))""",
         (kind,key,json.dumps(item,separators=(",",":"))))
 
 
-def record_usage(db, key, ts, data, account, model=None):
+def usage_item(key, ts, data, account, model):
     numbers = {k: int(data.get(k) or 0) for k in ("input_tokens", "cached_input_tokens", "output_tokens")}
     if min(numbers.values()) < 0 or numbers["cached_input_tokens"] > numbers["input_tokens"]:
         return
@@ -515,7 +538,13 @@ def record_usage(db, key, ts, data, account, model=None):
                 "cached":numbers["cached_input_tokens"], "output":numbers["output_tokens"]}
         if model:
             item["model"] = model
-        queue(db, "usage", ident, item)
+        return item
+
+
+def record_usage(db, key, ts, data, account, model=None):
+    item = usage_item(key, ts, data, account, model)
+    if item:
+        queue(db, "usage", item["id"], item)
 
 
 def record_snapshot(db, ts, limits, account):
@@ -564,6 +593,79 @@ def first_party_event(header_provider, *payloads):
     return True in details or header_provider is True
 
 
+def quota_anchors(info):
+    """Only the paired board supplies resets observed on a verified live account."""
+    entries = info.get("quota_anchors")
+    if not isinstance(entries, list):
+        return set()
+    return {tuple(pair) for pair in entries
+            if isinstance(pair, list) and len(pair) == 2 and all(type(v) is int for v in pair)
+            and pair[0] in WINDOWS and pair[1] > 0}
+
+
+def usage_counts(data):
+    if isinstance(data, dict):
+        counts = [data.get(k) for k in ("input_tokens", "cached_input_tokens", "output_tokens")]
+        if all(type(n) is int and n >= 0 for n in counts) and counts[1] <= counts[0]:
+            return counts
+
+
+def event_time(stamp):
+    return stamp if type(stamp) in (float, int) else datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def match_estimate(db, pending, stamp, data, account, provider, anchors, waiting):
+    """Consume only the very next usage event. A delayed/duplicate quota update is insufficient."""
+    item = pending["item"]
+    ts = item["ts"]
+    if not 0 <= event_time(stamp) - pending["time"] <= 15:
+        return
+    info, limits = data.get("info"), data.get("rate_limits")
+    if not isinstance(info, dict) or not isinstance(limits, dict) or limits.get("limit_id") != "codex":
+        return
+    last = info.get("last_token_usage")
+    if usage_counts(last) != [item["input"], item["cached"], item["output"]]:
+        return
+    for source in (data, info, last, limits):
+        if account_evidence(source, account) is False:
+            return
+        for field in ("thread_id", "session_id", "turn_id", "response_id"):
+            if field in source and (not isinstance(source[field], str)
+                                    or digest(source[field]) != pending["ids"].get(field)):
+                return
+    if not first_party_event(provider, data, info, last, limits):
+        return
+
+    # The entire set of reported Codex windows must agree. Never infer ownership
+    # from a shared thread creator, login, plan, or a rounded reset alone.
+    observed = {}
+    for side in ("primary", "secondary"):
+        window = limits.get(side)
+        if window is None:
+            continue
+        if not isinstance(window, dict) or account_evidence(window, account) is False:
+            return
+        minutes, reset = window.get("window_minutes"), window.get("resets_at")
+        if (type(minutes) is not int or minutes not in WINDOWS or minutes in observed
+                or type(reset) is not int or not reset - minutes * 60 <= ts < reset):
+            return
+        observed[minutes] = reset
+    if not observed:
+        return
+    missing = set(observed.items()) - anchors
+    if missing:
+        # Keep only a local digest of the missing window, never its account or usage.
+        waiting.update(digest(f"{m}:{r}") for m, r in missing)
+        return
+    for minutes, reset in observed.items():
+        # Ignore an old window retained by an open conversation after an early reset.
+        if any(m == minutes and r > reset + 120 and r - m * 60 <= ts for m, r in anchors):
+            return
+    longest = max(observed)
+    item["estimate"] = [longest, observed[longest]]
+    queue(db, "usage", item["id"], item)
+
+
 def scan_file(db, path, settings):
     account = settings.get("account")
     if not valid_tag(account):
@@ -571,6 +673,14 @@ def scan_file(db, path, settings):
     stat = path.stat()
     key = str(path)
     row = db.execute("SELECT size,modified,offset,state FROM checkpoints WHERE path=?", (key,)).fetchone()
+    anchors = settings.get("quota_anchors", set())
+    if row:
+        state = json.loads(row[3])
+        # Replay v2 files once, then only revisit a closed file when a previously
+        # missing trusted reset becomes available (including from another device).
+        if "waiting" not in state or (state["waiting"] and
+                set(state["waiting"]).intersection(digest(f"{m}:{r}") for m,r in anchors)):
+            row = None
     if row and row[:2] == (stat.st_size, stat.st_mtime_ns):
         return
     with open_log(path) as stream:
@@ -584,14 +694,17 @@ def scan_file(db, path, settings):
         if not isinstance(meta,dict):
             return
         header_provider = provider_evidence(meta)
+        creator = meta.get("creator_account_id")
+        expected_creator = (isinstance(creator, str) and digest(creator) == account
+                            and account_evidence(meta, account) is not False)
         first_line = None if meta else header
         if row and path.suffix == ".jsonl" and stat.st_size > row[0]:
-            state = json.loads(row[3])
             first_line = None
             stream.seek(row[2])
         else:
             state = {"modern": False, "last_total": 0}
         turns = state.setdefault("turns", {})
+        waiting = set(state.get("waiting", []))
         session_id = meta.get("id") or meta.get("session_id") or path.name.split(".jsonl")[0]
         legacy = []
         # Legacy forks replay their parent's counts and may rewrite timestamps. Ignore their
@@ -614,8 +727,14 @@ def scan_file(db, path, settings):
                     continue
                 kind = msg.get("type")
                 turn = data.get("turn_id")
+                is_count = kind == "event_msg" and data.get("type") == "token_count"
+                if (kind in ("turn_context", "token_usage_record") or is_count
+                        or (kind == "event_msg" and data.get("type") == "task_started")):
+                    pending = state.pop("pending", None)
                 if kind == "turn_context":
                     context = [public_model(data.get("model")), provider_evidence(data)]
+                    if account_evidence(data, account) is False:
+                        context[1] = False
                     state["active_context"] = context
                     if turn:
                         turns[turn] = context
@@ -642,9 +761,20 @@ def scan_file(db, path, settings):
                             and True in evidence and False not in evidence
                             and isinstance(usage, dict) and first_party_event(provider, data, usage)):
                         record_usage(db, "req:" + data["response_id"], ts, usage, account, model)
+                    elif (ts >= settings["since"] and expected_creator and evidence == (None, None)
+                          and meta.get("id") and data.get("thread_id") == meta["id"]
+                          and ("session_id" not in meta or data.get("session_id") == meta["session_id"])
+                          and usage_counts(usage) and first_party_event(provider, data, usage)):
+                        item = usage_item("req:" + data["response_id"], ts, usage, account, model)
+                        if item:
+                            ids = {k: digest(data[k]) for k in ("thread_id", "session_id", "turn_id", "response_id")
+                                   if isinstance(data.get(k), str)}
+                            state["pending"] = {"item": item, "ids": ids, "time": event_time(stamp)}
                     continue
-                if msg.get("type") != "event_msg" or data.get("type") != "token_count":
+                if not is_count:
                     continue
+                if pending and expected_creator:
+                    match_estimate(db, pending, stamp, data, account, provider, anchors, waiting)
                 limits = data.get("rate_limits")
                 event_account = account_evidence(data, account)
                 if (ts >= settings["since"] and event_account is not False and account_evidence(limits, account) is True
@@ -676,13 +806,15 @@ def scan_file(db, path, settings):
                         continue
                 if ts >= settings["since"] and last:
                     legacy.append((f"legacy:{session_id}:{total}:{stamp}", ts, last, account, model))
-            except (ValueError, TypeError, KeyError, OverflowError):
+            except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+                state.pop("pending", None)
                 continue
         if not state["modern"]:
             for item in legacy:
                 record_usage(db, *item)
         # Persist only complete lines. If the writer finishes a partial row later,
         # resume from the beginning of that row.
+        state["waiting"] = sorted(waiting)
         db.execute("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?,?,?)",
                    (key, stat.st_size, stat.st_mtime_ns, position, json.dumps(state)))
 
@@ -856,6 +988,7 @@ def local_identity(home):
 
 def shared_scope(settings):
     info = post(settings, "api/account-scope", None)
+    settings["quota_anchors"] = quota_anchors(info)
     if "account_tag" not in info:
         raise RuntimeError("服务器未提供共享账号信息，请检查服务端版本。")
     if info["account_tag"] is not None:
@@ -913,30 +1046,43 @@ def quota_rows(rpc, account_id, expected, now):
 
 
 PROBE_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, queue_module.Empty)
+PROBE_TIMEOUTS = (queue_module.Empty, subprocess.TimeoutExpired, TimeoutError)
 
 
-def live_data(rpc, expected, now):
+def live_data(rpc, expected, now, *, raise_timeout=False):
     kind, identity, _ = read_identity(rpc)
     status = identity_status(kind, identity, expected)
     if status == "shared":
         try:
             return status, quota_rows(rpc, identity, expected, now)
         except PROBE_ERRORS as exc:
+            if raise_timeout and isinstance(exc, PROBE_TIMEOUTS):
+                raise
             LOG.info("Live quota unavailable (%s)", type(exc).__name__)
     return status, []
 
 
 def fetch_live(settings):
-    if not Path(settings["home"]).is_dir():
+    home = Path(settings["home"])
+    if not home.is_dir():
         return "unavailable", []
-    try:
-        exe = codex_executable()
-        if exe:
-            with app_server(exe, Path(settings["home"])) as rpc:
-                return live_data(rpc, settings.get("account"), time.time)
-    except PROBE_ERRORS as exc:
-        # Never log protocol replies (account/read can contain an email) or environment data.
-        LOG.info("Live quota unavailable (%s); syncing retained snapshots", type(exc).__name__)
+    for attempt in range(2):
+        try:
+            exe = codex_executable()
+            if not exe:
+                break
+            # The deadline belongs to the whole RPC session. Start fresh and
+            # check the identity again in case the user switched accounts.
+            with app_server(exe, home) as rpc:
+                return live_data(rpc, settings.get("account"), time.time, raise_timeout=not attempt)
+        except PROBE_ERRORS as exc:
+            # Never log protocol replies (account/read can contain an email) or environment data.
+            if not attempt and isinstance(exc, PROBE_TIMEOUTS):
+                LOG.info("Retrying timed out Codex probe (%s)", type(exc).__name__)
+                time.sleep(1)
+                continue
+            LOG.info("Live quota unavailable (%s); syncing retained snapshots", type(exc).__name__)
+            break
     return "unavailable", []
 
 
@@ -985,31 +1131,46 @@ def run_sync():
     settings["account"] = account
     if not account:
         status, _ = fetch_live(settings)
-        if not post(settings, "api/sync", {"usage":[], "snapshots":[], "account_status":status}).get("ok"):
+        if not post(settings, "api/sync", {"usage":[], "snapshots":[], "account_status":status,
+                                            "collector_version":COLLECTOR_VERSION}).get("ok"):
             raise RuntimeError("服务器未确认设备状态。")
         LOG.info("等待管理员确认共享账号，本次仅更新了设备状态。")
         return
     # Never take the upload scope from settings created by an older collector.
     with contextlib.closing(database(account)) as db:
+        status, snapshots = fetch_live(settings)
+        envelope = {"collector_version":COLLECTOR_VERSION, "scope_version":2, "account_tag":account,
+                    "account_status":status}
+        with db:
+            for item in snapshots:
+                key = f"live:{item['ts']}:{item['window_minutes']}"
+                queue(db, "snapshots", key, item)
+        # Commit a newly observed window first. The board independently checks
+        # estimates against earlier live readings, even during the first sync.
+        if any((s["window_minutes"], s["reset"]) not in settings["quota_anchors"] for s in snapshots):
+            if not post(settings, "api/sync", dict(envelope, usage=[], snapshots=snapshots)).get("ok"):
+                raise RuntimeError("服务器未确认额度快照。")
+            with db:
+                db.executemany("DELETE FROM outbox WHERE kind='snapshots' AND id=?",
+                               [(f"live:{s['ts']}:{s['window_minutes']}",) for s in snapshots])
+            if shared_scope(settings) != account:
+                raise RuntimeError("看板的共享账号已变化，请重新同步。")
         for path in files(home, settings["since"]):
             try:
                 with db:
                     scan_file(db, path, settings)
             except (OSError, EOFError, ValueError) as exc:
                 LOG.warning("Skipped unreadable session (%s)", type(exc).__name__)
-        status, snapshots = fetch_live(settings)
-        with db:
-            for item in snapshots:
-                key = f"live:{item['ts']}:{item['window_minutes']}"
-                queue(db, "snapshots", key, item)
         first = True
         while True:
             rows = db.execute("""SELECT rowid,kind,data FROM outbox WHERE
                     CASE WHEN json_valid(data) THEN json_extract(data,'$.account_tag') END=?
-                    AND kind IN ('usage','snapshots') ORDER BY rowid LIMIT 750""", (account,)).fetchall()
+                    AND kind IN ('usage','snapshots')
+                    AND (? OR json_type(data,'$.estimate') IS NULL)
+                    ORDER BY rowid LIMIT 750""", (account, bool(settings["quota_anchors"]))).fetchall()
             if not first and not rows:
                 break
-            body = {"scope_version":2, "account_tag":account, "account_status":status, "usage":[], "snapshots":[]}
+            body = dict(envelope, usage=[], snapshots=[])
             for _, kind, data in rows:
                 body[kind].append(json.loads(data))
             if not post(settings, "api/sync", body).get("ok"):
