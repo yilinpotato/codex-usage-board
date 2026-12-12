@@ -37,11 +37,11 @@ CREATE TABLE IF NOT EXISTS login_codes (
  expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS codes (
  hash TEXT PRIMARY KEY, kind TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users, expires INTEGER NOT NULL,
- member_name TEXT);
+ member_name TEXT, issuer_device_id INTEGER REFERENCES devices);
 CREATE TABLE IF NOT EXISTS devices (
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users, name TEXT NOT NULL,
  secret TEXT UNIQUE NOT NULL, last_sync INTEGER, revoked INTEGER NOT NULL DEFAULT 0, enrollment_code TEXT,
- account_status TEXT, account_checked_at INTEGER);
+ account_status TEXT, account_checked_at INTEGER, kind TEXT NOT NULL DEFAULT 'collector');
 CREATE TABLE IF NOT EXISTS browser_requests (
  ticket TEXT PRIMARY KEY, challenge TEXT UNIQUE NOT NULL, browser TEXT NOT NULL, comparison TEXT NOT NULL,
  expires INTEGER NOT NULL, device_id INTEGER REFERENCES devices);
@@ -88,6 +88,8 @@ def initialize():
         code_columns = {row['name'] for row in db().execute('PRAGMA table_info(codes)')}
         if 'member_name' not in code_columns:
             db().execute('ALTER TABLE codes ADD COLUMN member_name TEXT')
+        if 'issuer_device_id' not in code_columns:
+            db().execute('ALTER TABLE codes ADD COLUMN issuer_device_id INTEGER REFERENCES devices')
         device_columns = {row['name'] for row in db().execute('PRAGMA table_info(devices)')}
         if 'enrollment_code' not in device_columns:
             db().execute('ALTER TABLE devices ADD COLUMN enrollment_code TEXT')
@@ -95,6 +97,8 @@ def initialize():
             db().execute('ALTER TABLE devices ADD COLUMN account_status TEXT')
         if 'account_checked_at' not in device_columns:
             db().execute('ALTER TABLE devices ADD COLUMN account_checked_at INTEGER')
+        if 'kind' not in device_columns:
+            db().execute("ALTER TABLE devices ADD COLUMN kind TEXT NOT NULL DEFAULT 'collector'")
 
 def now():
     return int(time.time())
@@ -119,7 +123,8 @@ def digest(value):
 
 def string(data, key, maximum, minimum=1):
     value = data.get(key)
-    if not isinstance(value, str) or not minimum <= len(value) <= maximum or any(ord(c)<32 for c in value):
+    if (not isinstance(value, str) or not minimum <= len(value) <= maximum
+            or any(unicodedata.category(c) in ('Cc','Cs') for c in value)):
         fail(400, '字段无效：' + key)
     return value
 
@@ -162,12 +167,16 @@ def private(admin=False):
     def deco(fn):
         @wraps(fn)
         def checked(*args, **kwargs):
-            g.user = viewer()
-            if g.user is None:
-                fail(401, '请先登录')
-            if admin and not g.user['admin']:
-                fail(403, '需要管理员权限')
-            return fn(*args, **kwargs)
+            # Check authorization and act on the same snapshot. A concurrent
+            # revocation cannot race a new pairing code or a device edit.
+            with db():
+                db().execute('BEGIN IMMEDIATE' if request.method == 'POST' else 'BEGIN')
+                g.user = viewer()
+                if g.user is None:
+                    fail(401, '请先登录')
+                if admin and not g.user['admin']:
+                    fail(403, '需要管理员权限')
+                return fn(*args, **kwargs)
         return checked
     return deco
 
@@ -175,17 +184,30 @@ def cookie_opts():
     return dict(secure=os.environ.get('TOKEN_COOKIE_SECURE', '1') == '1', httponly=True,
                 samesite='Strict', path=os.environ.get('TOKEN_COOKIE_PATH', '/codex-usage/'))
 
+def retire_session():
+    """Each independent browser owns a single session. Collector sessions can be shared."""
+    previous = request.cookies.get(COOKIE,'')
+    if not previous:
+        return
+    hashed = digest(previous)
+    browser = db().execute("""SELECT d.id FROM sessions s JOIN devices d ON d.id=s.device_id
+                              WHERE s.hash=? AND d.kind='browser'""",(hashed,)).fetchone()
+    if browser:
+        db().execute('UPDATE devices SET revoked=1 WHERE id=?',(browser['id'],))
+        db().execute('DELETE FROM codes WHERE issuer_device_id=?',(browser['id'],))
+    db().execute('DELETE FROM sessions WHERE hash=?',(hashed,))
+
 def issue_session(uid, device_id=None, **result):
     """Called inside the transaction consuming an invite or single-use login code."""
     secret = secrets.token_urlsafe(32)
     expires = 0 if device_id is not None else now()+ONBOARDING_TTL
     db().execute('DELETE FROM sessions WHERE device_id IS NULL AND expires<=?', (now(),))
-    previous = request.cookies.get(COOKIE,'')
-    if previous:
-        db().execute('DELETE FROM sessions WHERE hash=?',(digest(previous),))
+    retire_session()
     db().execute('INSERT INTO sessions(hash,user_id,device_id,expires) VALUES (?,?,?,?)',
                  (digest(secret),uid,device_id,expires))
     user = db().execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+    if device_id is not None:
+        result['device_id'] = device_id
     response = jsonify(user=public_user(user),**result)
     response.set_cookie(COOKIE, secret, max_age=BROWSER_COOKIE_AGE if device_id is not None else ONBOARDING_TTL,
                         **cookie_opts())
@@ -250,7 +272,7 @@ def bearer_device():
     if not auth.startswith('Bearer ') or len(auth)>128:
         fail(401,'设备密钥无效')
     device = db().execute('''SELECT d.id,d.user_id,u.admin FROM devices d JOIN users u ON u.id=d.user_id
-                          WHERE d.secret=? AND d.revoked=0''',
+                          WHERE d.secret=? AND d.revoked=0 AND d.kind='collector' ''',
                           (digest(auth[7:]),)).fetchone()
     if not device:
         fail(401,'设备未绑定或已撤销')
@@ -353,23 +375,29 @@ def browser_finish():
 def logout():
     body()
     with db():
-        db().execute('DELETE FROM sessions WHERE hash=?',(digest(request.cookies.get(COOKIE,'')),))
+        db().execute('BEGIN IMMEDIATE')
+        retire_session()
     response = jsonify(ok=True)
     response.delete_cookie(COOKIE, **cookie_opts())
     return response
 
-def store_code(kind, uid, ttl):
-    code = secrets.token_urlsafe(18)
+def store_code(kind, uid, ttl, *, short_pair=False, issuer_device_id=None):
     ends = now()+ttl
     db().execute('DELETE FROM codes WHERE expires<=?', (now(),))
-    db().execute('INSERT INTO codes(hash,kind,user_id,expires) VALUES (?,?,?,?)',
-                 (digest(code),kind,uid,ends))
-    return code, ends
+    # Short numeric codes are for interactive pairing only. Deployment and recovery
+    # keep the original high-entropy code and are usable by older installers.
+    while True:
+        code = f'{secrets.randbelow(10**10):010d}' if short_pair else secrets.token_urlsafe(18)
+        added = db().execute('''INSERT INTO codes(hash,kind,user_id,expires,issuer_device_id)
+                                VALUES (?,?,?,?,?) ON CONFLICT(hash) DO NOTHING''',
+                             (digest(code),kind,uid,ends,issuer_device_id))
+        if added.rowcount:
+            return code, ends
 
 def new_code(kind, ttl):
     body()
-    with db():
-        code, ends = store_code(kind,g.user['id'],ttl)
+    code, ends = store_code(kind,g.user['id'],ttl,short_pair=kind=='pair',
+                            issuer_device_id=g.user['device_id'] if kind=='pair' else None)
     return jsonify(code=code,expires=ends)
 
 @app.post('/api/invites')
@@ -381,6 +409,13 @@ def invite():
 @private()
 def pair_code():
     return new_code('pair',1200)
+
+def enrollment_hash(data):
+    code = string(data,'code',128).strip()
+    # Accept grouped digits. Legacy URL-safe codes can contain significant hyphens.
+    if re.fullmatch(r'[0-9](?:[ -]?[0-9]){9}',code):
+        code = code.replace(' ','').replace('-','')
+    return digest(code)
 
 def spend_code(hashed, kinds):
     """Read and consume a code inside the caller's write transaction."""
@@ -405,6 +440,33 @@ def create_new_member(data):
         fail(409,'这个昵称已经有人使用，请换一个','name_taken')
     return created.lastrowid, name
 
+def enroll_member(data, code, kinds):
+    record = spend_code(code,kinds)
+    if record['kind']=='invite':
+        return create_new_member(data)
+    uid = record['user_id']
+    name = db().execute('SELECT name FROM users WHERE id=?',(uid,)).fetchone()['name']
+    return uid, name
+
+@app.post('/api/join-browser')
+def join_browser():
+    data = body()
+    throttle('join-browser')
+    kind = data.get('kind')
+    if kind not in ('invite','pair'):
+        fail(400,'请选择邀请码或配对码')
+    code = enrollment_hash(data)
+    device_name = label(data,'device_name')
+    with db():
+        db().execute('BEGIN IMMEDIATE')
+        uid, _ = enroll_member(data,code,(kind,))
+        # Browser-only devices have no collector credential. Their only credential
+        # is the HttpOnly cookie issued in the same transaction as code redemption.
+        did = db().execute("""INSERT INTO devices(user_id,name,secret,kind)
+                              VALUES (?,?,?,'browser')""",
+                           (uid,device_name,'browser:'+secrets.token_hex(32))).lastrowid
+        return issue_session(uid,did)
+
 @app.post('/api/register')
 def register():
     data = body()
@@ -424,7 +486,7 @@ def pair():
     token = secrets.token_urlsafe(36)
     with db():
         db().execute('BEGIN IMMEDIATE')
-        uid = spend_code(digest(string(data,'code',128).strip()),('pair',))['user_id']
+        uid = spend_code(enrollment_hash(data),('pair',))['user_id']
         did = db().execute('INSERT INTO devices(user_id,name,secret) VALUES (?,?,?)',
                            (uid,name,digest(token))).lastrowid
     return jsonify(token=token,device_id=did)
@@ -433,7 +495,7 @@ def pair():
 def enroll_device():
     data = body()
     throttle('enroll-device')
-    code = digest(string(data,'code',128).strip())
+    code = enrollment_hash(data)
     device_name = label(data,'device_name')
     token = data.get('enrollment_secret')
     if 'enrollment_secret' in data and (not isinstance(token,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{43}',token)):
@@ -448,12 +510,7 @@ def enroll_device():
                                 (hashed,code)).fetchone()
         if previous is not None:
             return jsonify(token=token,device_id=previous['id'],username=previous['name'])
-        invite = spend_code(code,('invite','pair'))
-        if invite['kind']=='invite':
-            uid, name = create_new_member(data)
-        else:
-            uid = invite['user_id']
-            name = db().execute('SELECT name FROM users WHERE id=?',(uid,)).fetchone()['name']
+        uid, name = enroll_member(data,code,('invite','pair'))
         try:
             did = db().execute('INSERT INTO devices(user_id,name,secret,enrollment_code) VALUES (?,?,?,?)',
                                (uid,device_name,hashed,code)).lastrowid
@@ -461,17 +518,30 @@ def enroll_device():
             fail(409,'设备密钥已使用，请重新开始绑定')
     return jsonify(token=token,device_id=did,username=name)
 
+@app.post('/api/rename-device')
+@private()
+def rename_device():
+    data = body()
+    did = integer(data,'device_id',1,2**31-1)
+    name = label(data)
+    changed = db().execute('''UPDATE devices SET name=?
+                              WHERE id=? AND revoked=0 AND (user_id=? OR ?=1)''',
+                           (name,did,g.user['id'],g.user['admin'])).rowcount
+    if not changed:
+        fail(404,'设备不存在、已撤销或不属于当前用户')
+    return jsonify(ok=True,device_id=did,name=name)
+
 @app.post('/api/revoke')
 @private()
 def revoke():
     did = integer(body(),'device_id',1,2**31-1)
-    with db():
-        cur = db().execute('UPDATE devices SET revoked=1 WHERE id=? AND (user_id=? OR ?=1)',
-                           (did,g.user['id'],g.user['admin']))
-        if not cur.rowcount:
-            fail(404, '设备不存在或不属于当前用户')
-        db().execute('DELETE FROM sessions WHERE device_id=?',(did,))
-        db().execute('DELETE FROM login_codes WHERE device_id=?',(did,))
+    cur = db().execute('UPDATE devices SET revoked=1 WHERE id=? AND (user_id=? OR ?=1)',
+                       (did,g.user['id'],g.user['admin']))
+    if not cur.rowcount:
+        fail(404, '设备不存在或不属于当前用户')
+    db().execute('DELETE FROM sessions WHERE device_id=?',(did,))
+    db().execute('DELETE FROM login_codes WHERE device_id=?',(did,))
+    db().execute('DELETE FROM codes WHERE issuer_device_id=?',(did,))
     return jsonify(ok=True)
 
 @app.post('/api/limits')
@@ -670,8 +740,6 @@ def selected_cycle(results):
 @private()
 def dashboard():
     current = now()
-    # A single read transaction keeps accounts, snapshots and device totals consistent.
-    db().execute('BEGIN')
     periods = periods_for_devices(current)
     results = {k:distribution(m,current) for k,m in [('short',300),('weekly',10080)]}
     selected = selected_cycle(results)
@@ -689,7 +757,9 @@ def dashboard():
             item[k] = {'tokens':0 if available else None, 'pct':0.0 if available else None, 'over':False}
         users[u['id']] = item
         member_models[u['id']] = {}
-    for dev in db().execute('SELECT id,user_id,name,last_sync,revoked,account_status,account_checked_at FROM devices ORDER BY id'):
+    for dev in db().execute("""SELECT id,user_id,name,last_sync,revoked,account_status,account_checked_at,kind
+                               FROM devices WHERE kind='collector' OR (revoked=0 AND (user_id=? OR ?=1))
+                               ORDER BY id""",(g.user['id'],g.user['admin'])):
         member = users[dev['user_id']]
         item = dict(dev)
         if not g.user['admin'] and dev['user_id'] != g.user['id']:
@@ -727,7 +797,8 @@ def dashboard():
             row['token_share'] = row['tokens']/item['cycle']['tokens'] if item['cycle']['tokens'] else 0.0
         item['cycle']['models'] = models
     window = results[selected][0] if selected else None
-    return jsonify(now=current,user=public_user(g.user),cycle=window,pending_reset=pending_reset,
+    return jsonify(now=current,user=public_user(g.user),current_device_id=g.user['device_id'],
+                   cycle=window,pending_reset=pending_reset,
                    windows={k:v[0] for k,v in results.items()},members=list(users.values()),
                    history=recent_changes(latest_window['minutes'] if latest_window else None))
 

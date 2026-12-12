@@ -100,8 +100,8 @@ a {color:var(--blue);text-underline-offset:3px}
 .device-list summary {cursor:pointer}
 .device-list ul {margin:4px 0 0;padding:0;list-style:none}
 .device-list li {display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap;padding:3px 0}
-.browser-login {margin:18px 0 24px}
-.browser-login h2 {font-size:18px;margin-bottom:4px}
+.browser-login {margin:12px 0 16px}
+.browser-login p+p {margin-top:6px}
 .browser-login button {margin-top:10px}
 .browser-login .error:not(:empty),#poll-status {margin-top:12px}
 .login-help {border-top:1px solid var(--soft);padding:11px 0;font-size:14px}
@@ -111,6 +111,8 @@ a {color:var(--blue);text-underline-offset:3px}
 .copy-fallback {width:100%;height:72px;margin:8px 0 0;background:var(--surface);color:var(--ink);border:1px solid var(--line);padding:6px;resize:vertical}
 .devicecard {border-top:1px solid var(--ink);padding:18px 0}
 .devicecard h2,.devicecard h3 {margin-bottom:8px}
+.device-actions .actionrow:first-child {margin:0 0 12px}
+.current-device {color:var(--blue);white-space:nowrap}
 .actionrow {display:flex;flex-wrap:wrap;gap:10px;margin-top:15px}
 .managed-device {padding:12px 0;border-top:1px solid var(--soft)}
 .managed-device>div {min-width:0}
@@ -122,7 +124,31 @@ a {color:var(--blue);text-underline-offset:3px}
 .empty {padding:20px 0}
 .signin {max-width:400px;margin:clamp(16px,6vh,64px) auto;border-block:2px solid var(--ink);padding:24px 0}
 .signin h1 {font-size:38px;margin-bottom:22px}
-.signin .switch {margin-top:18px}
+.signin.entry {max-width:446px;border:0;padding:0;margin-block:clamp(8px,4vh,52px)}
+.entry h1 {margin-bottom:24px}
+.join-switch {display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--line);margin-bottom:22px}
+.join-switch button {background:transparent;font-weight:700;color:var(--ink);padding:10px;border:0;font-size:15px}
+.join-switch button+button {border-left:1px solid var(--line)}
+.join-switch button[aria-pressed=true] {background:var(--yellow)}
+.join-switch button[aria-pressed=false]:hover {background:var(--surface)}
+#join-form {margin-bottom:22px;gap:16px}
+#join-form .primary {min-height:46px;font-size:15px}
+#join-form input,#rename-device input {font-size:16px;font-weight:400;width:100%}
+#join-form[data-mode=pair] input {font-variant-numeric:tabular-nums;letter-spacing:.08em}
+.entry .login-help {padding-block:14px;border-color:var(--line)}
+.entry .login-help summary {display:flex;align-items:center;justify-content:space-between;list-style:none}
+.entry .login-help summary::-webkit-details-marker {display:none}
+.entry .login-help summary::after {content:"+";font-size:20px;line-height:1}
+.entry .login-help[open] summary::after {content:"−"}
+.sync-help {border-top:1px solid var(--soft);padding-top:16px}
+.sync-help .actionrow {margin-top:10px;gap:9px 24px}
+.sync-help a.btn {border:0;color:var(--blue);padding:4px 0;gap:5px}
+.sync-help a.btn:hover {background:transparent;text-decoration:underline}
+#rename-device {margin-top:20px}
+#pair-qr:not([hidden]) {display:flex;justify-content:center;margin-bottom:12px}
+#pair-qr svg {max-width:100%;height:auto}
+.code.pair-digits {border:none;background:transparent;text-align:center;letter-spacing:.12em;font:bold 25px/1.3 monospace;padding:2px 0}
+#invite-status:empty {display:none}
 .form {display:grid;gap:14px}
 .form label {display:grid;gap:5px;font-size:14px;font-weight:700}
 .form input {border:1px solid var(--ink);background:var(--surface);color:var(--ink);padding:10px 12px;min-width:0;border-radius:0}
@@ -170,5 +196,13 @@ dialog .sub {margin:14px 0}
   .textbtn {font-size:12px}
   .devline {display:grid;grid-template-columns:1fr 1fr;gap:3px 8px}
   .devline .sub {font-size:11px}
-  .managed-device {align-items:flex-start}
+  .managed-device {align-items:flex-start;gap:8px}
+  .entry h1 {font-size:32px;margin-bottom:20px}
+  .entry .form input {font-size:16px}
+  .sync-help .actionrow {gap:8px 14px}
+  .sync-help a.btn {font-size:12px}
+  dialog {padding:18px}
+  .device-actions .actionrow {gap:8px}
+  .device-actions .btn {font-size:12px;padding:8px}
+  .device-actions .icon {width:15px}
 }

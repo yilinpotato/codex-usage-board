@@ -52,8 +52,8 @@ function signedOut() {
   modal.close();el('account').replaceChildren();renderLogin();
 }
 const clients=[
-  {os:'Windows',zip:'./downloads/codex-usage-client.zip',installer:'安装同步.cmd'},
-  {os:'macOS',zip:'./downloads/codex-usage-macos.zip',installer:'安装同步.command'},
+  {os:'Windows',zip:'./downloads/codex-usage-client.zip'},
+  {os:'macOS',zip:'./downloads/codex-usage-macos.zip'},
 ];
 const platform=navigator.platform||'';
 function loginHelp() {
@@ -65,7 +65,7 @@ function loginHelp() {
   if(/^Win/.test(platform))return {
     open:'在已绑定的电脑上，双击桌面「Codex 额度看板」即可打开。',
     confirm:'双击这台电脑桌面的「确认看板登录」',
-    code:'双击桌面「Codex 看板登录码」',copy:'请按 Ctrl+C 复制选中的内容。',
+    code:'在解压的安装包中打开「显示登录码.cmd」',copy:'请按 Ctrl+C 复制选中的内容。',
   };
   return {
     open:'在已绑定的电脑上打开看板。Windows 用桌面「Codex 额度看板」，Mac 用「启动看板.command」。',
@@ -82,14 +82,36 @@ function cancelBrowserLogin() {
   clearTimeout(browserLogin?.timer);
   browserLogin=null;
 }
-function renderLogin(message='') {
+function browserName() {
+  const ua=navigator.userAgent;
+  if(/iPhone/i.test(ua) || platform==='iPhone')return 'iPhone';
+  if(/iPad/i.test(ua) || (platform==='MacIntel' && navigator.maxTouchPoints>1))return 'iPad';
+  if(/Android/i.test(ua))return 'Android 设备';
+  if(/^Win/.test(platform))return 'Windows 浏览器';
+  if(/^Mac/.test(platform))return 'Mac 浏览器';
+  return '网页浏览器';
+}
+function renderLogin(message='',mode='invite',code='') {
   cancelBrowserLogin();
   el('nav').replaceChildren();
-  root.innerHTML='<section class="signin"><h1>设备登录</h1><p>'+help.open+'</p>'+
-    '<div class="browser-login"><h2>在当前浏览器登录</h2><p class="sub">复制请求后，'+help.confirm+'。</p>'+
-    '<button class="btn primary" data-action="start-browser">复制登录请求</button><p class="error" role="alert" id="login-error">'+esc(message)+'</p></div>'+
-    '<details class="login-help"><summary>收到成员邀请码了？</summary><p>解压采集器，Windows 双击「安装同步.cmd」，Mac 双击「安装同步.command」。按提示输入邀请码、填写看板昵称。</p><div class="actionrow">'+downloadLinks()+'</div></details>'+
-    '<details class="login-help"><summary>使用旧版设备登录码</summary><form class="form" id="device-code"><label>设备登录码<input name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" placeholder="XXXX-XXXX-XXXX"></label><p class="sub">'+help.code+'获取，2 分钟内有效。</p><p class="error" role="alert"></p><button class="btn">在此浏览器登录</button></form></details></section>';
+  const pair=mode==='pair';
+  const switcher=[['invite','新成员'],['pair','已有成员']].map(([key,label])=>
+    '<button type="button" data-action="login-mode" data-key="'+key+'" aria-pressed="'+(mode===key)+'">'+label+'</button>').join('');
+  root.innerHTML='<section class="signin entry"><h1>'+(pair?'登录新设备':'用邀请码加入')+'</h1>'+
+    '<div class="join-switch" role="group" aria-label="选择登录方式">'+switcher+'</div>'+
+    '<form class="form" id="join-form" data-mode="'+mode+'">'+
+      (pair?'<p class="sub">'+(code?'确认后，这台设备会登录生成配对码的成员账号。':'在已登录的设备上打开「设备接入 → 添加我的设备」，扫描二维码或输入配对码。')+'</p>':'')+
+      '<label>'+(pair?'配对码':'邀请码')+'<input name="code" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false" '+
+        (pair?'inputmode="numeric" placeholder="10 位数字"':'placeholder="粘贴管理员发来的邀请码"')+' value="'+esc(code)+'"></label>'+
+      (pair?'':'<label>昵称<input name="name" required maxlength="64" autocomplete="nickname" placeholder="大家怎么称呼你？"></label>')+
+      '<p class="error" role="alert">'+esc(message)+'</p>'+
+      '<button class="btn primary" type="submit">'+(pair?'登录并绑定':'加入看板')+icon('right')+'</button>'+
+    '</form>'+
+    '<details class="login-help"><summary>已安装采集器</summary><div class="browser-login">'+
+      '<p class="sub">'+help.open+'</p><p class="sub">想在这里登录，复制请求后，'+help.confirm+'。</p>'+
+      '<button class="btn" data-action="start-browser">复制登录请求</button><p class="error" role="alert" id="login-error"></p></div>'+
+      '<form class="form" id="device-code"><label>设备登录码<input name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" placeholder="XXXX-XXXX-XXXX"></label><p class="sub">'+help.code+'获取，2 分钟内有效。</p><p class="error" role="alert"></p><button class="btn">在此浏览器登录</button></form></details>'+
+    '<div class="sync-help"><p class="sub">浏览器可以直接查看。同步电脑用量需安装采集器。</p><div class="actionrow">'+downloadLinks()+'</div></div></section>';
 }
 async function copyWithFallback(text,field) {
   try {
@@ -226,7 +248,7 @@ function memberChart() {
 }
 
 function memberDetail(m) {
-  const cycle=m.cycle||{}, models=cycle.models||[], devices=m.devices||[];
+  const cycle=m.cycle||{}, models=cycle.models||[], devices=(m.devices||[]).filter(d=>d.kind!=='browser');
   const modelRows=models.map(item=>'<tr><td>'+esc(item.model||'未记录模型')+'</td><td>'+count(item.tokens)+'</td><td>'+percent(100*item.token_share)+'</td><td>'+percent(num(cycle.pct)&&cycle.pct>0&&num(item.pct)?100*item.pct/cycle.pct:null)+'</td></tr>').join('');
   const modelTable=models.length?'<table class="detail-table"><thead><tr><th>模型</th><th>Token</th><th>Token 占比</th><th>额度占比¹</th></tr></thead><tbody>'+modelRows+'</tbody></table><p class="sub model-note">¹ 按模型系数估算，占此成员本轮用量。</p>':'<p class="sub">本轮暂无模型用量。</p>';
   const deviceRows=devices.map(device=>'<li><span>'+esc(device.name)+'</span><span>'+(device.cycle?.tokens>0?count(device.cycle.tokens)+' Token':'暂无可核实用量')+'</span></li>').join('');
@@ -277,27 +299,38 @@ function historyView() {
     '</tbody></table></div>';
 }
 function deviceRow(dev,canManage) {
+  const current=state.data.current_device_id===dev.id;
+  const browser=dev.kind==='browser';
+  const heading='<b>'+esc(dev.name)+'</b>'+(current?'<span class="badge current-device">'+(browser?'当前浏览器':'登录来源')+'</span>':'');
+  const edit=canManage&&!dev.revoked;
+  const rename=edit?'<button class="btn" data-action="rename" data-id="'+dev.id+'">改名</button>':'';
+  const remove=edit&&!(current&&browser)?'<button class="textbtn" data-action="revoke" data-id="'+dev.id+'">'+(browser?'移除':'撤销设备密钥')+'</button>':'';
+  if(browser) {
+    return '<div class="managed-device between wrap"><div>'+heading+'<p class="device-meta">浏览器登录</p></div>'+
+      '<div class="row wrap">'+rename+remove+'</div></div>';
+  }
   const active=num(dev.last_sync)&&currentTime()-dev.last_sync<=1800;
   const status=dev.revoked?'已撤销':!dev.last_sync?'待首次同步':active?'同步正常':'同步延迟';
-  const action=dev.revoked||!canManage?'':'<button class="btn" data-action="revoke" data-id="'+esc(dev.id)+'">撤销设备密钥</button>';
   const usage=dev.cycle?.tokens>0?'本轮 '+count(dev.cycle.tokens)+' Token'+(num(dev.cycle.pct)?' · 折算占用 '+percent(dev.cycle.pct):''):'本轮暂无可核实的 Token';
   const lifetime=dev.periods?.all>0?' · 累计已核实 '+count(dev.periods.all)+' Token':'';
   const accountLabel={shared:'已登录共用账号',other:'正在使用其他账号',signed_out:'未登录 ChatGPT',unavailable:'暂未识别账号'}[dev.account_status];
   const lastAccount=accountLabel&&!dev.revoked?' · <span title="账号核对时间 '+esc(dt(dev.account_checked_at))+'">'+accountLabel+'</span>':'';
-  return '<div class="managed-device between wrap"><div><b>'+esc(dev.name)+'</b><p class="device-meta">'+usage+'</p><span class="sub device-meta">最近同步 '+dt(dev.last_sync)+lastAccount+lifetime+'</span></div>'+
-    '<div class="row wrap"><span class="pill"><i class="dot '+(dev.revoked || !dev.last_sync?'off':active?'':'warn')+'"></i>'+status+'</span>'+action+'</div></div>';
+  return '<div class="managed-device between wrap"><div>'+heading+'<p class="device-meta">'+usage+'</p><span class="sub device-meta">最近同步 '+dt(dev.last_sync)+lastAccount+lifetime+'</span></div>'+
+    '<div class="row wrap"><span class="pill"><i class="dot '+(dev.revoked || !dev.last_sync?'off':active?'':'warn')+'"></i>'+status+'</span>'+rename+remove+'</div></div>';
 }
 function devices() {
   const admin=state.user.admin;
-  const owners=state.data.members;
+  const owners=[...state.data.members].sort((a,b)=>Number(b.id===state.user.id)-Number(a.id===state.user.id));
   const groups=owners.map(owner=>{
     const devs=owner.devices || [];
     return '<article class="devicecard"><div class="between"><h3>'+esc(owner.name)+(owner.id===state.user.id?' <span class="badge">我</span>':'')+'</h3><span class="sub">'+count(devs.length)+' 台设备</span></div>'+
       (devs.length?devs.map(dev=>deviceRow(dev,admin || owner.id===state.user.id)).join(''):'<p class="sub device-meta">尚未绑定设备</p>')+'</article>';
   }).join('');
-  return '<section class="devicecard"><h2>接入电脑</h2><p class="sub">每台电脑每 15 分钟同步一次。</p><div class="actionrow">'+
-    (admin?'<button class="btn primary" data-action="invite">邀请新成员</button>':'')+'<button class="btn" data-action="pair">'+icon('pair')+'添加我的电脑</button>'+
-    downloadLinks()+'</div></section>'+
+  return '<section class="devicecard device-actions"><div class="actionrow">'+
+    '<button class="btn primary" data-action="pair">'+icon('pair')+'添加我的设备</button>'+
+    (admin?'<button class="btn" data-action="invite">邀请新成员</button>':'')+'</div>'+
+    '<p class="sub">手机、平板或电脑都可以扫码登录。要同步电脑用量，请在采集器中输入配对码。</p>'+
+    '<div class="actionrow">'+downloadLinks()+'</div></section>'+
     '<div class="sectionhead"><h2>成员设备</h2></div>'+groups;
 }
 function render() {
@@ -321,25 +354,72 @@ function dialogHtml(title,body) {
 }
 function showCode(code,kind) {
   const pair=kind==='pair';
-  const downloads=clients.map(({os,installer,zip})=>os+' 采集器（'+installer+'） '+new URL(zip,location.href).href).join('\n');
-  const shared=pair?code:'邀请你加入 Codex 额度看板。\n'+downloads+
-    '\n下载并解压，打开对应的安装程序，输入邀请码，再填写你想在看板上显示的名字。\n邀请码：'+code+'\n24 小时内有效。';
-  dialogHtml(pair?'添加我的电脑':'成员邀请码','<p class="sub">'+(pair?'在另一台电脑解压采集器，运行「安装同步」并输入配对码。':'把邀请信息发给新成员。对方在自己的电脑上输入邀请码、选好名字，就会开始同步。')+'</p>'+
-    '<div class="code">'+esc(code)+'</div><p class="sub">'+(pair?'20 分钟':'24 小时')+'内有效，可用一次。</p>'+
-    '<textarea id="invite-text" class="copy-fallback" aria-label="邀请信息" readonly hidden>'+esc(shared)+'</textarea>'+
-    '<div class="actionrow"><button data-action="copy-code" class="btn primary">'+(pair?'复制配对码':'复制邀请信息')+'</button></div><p id="invite-status" class="sub" role="status"></p>');
+  const url=new URL('./',location.href);
+  url.hash=new URLSearchParams({[kind]:code}).toString();
+  const shared=pair?code:'邀请你加入 Codex 额度看板。打开链接，填写昵称就能查看。\n'+url.href+
+    '\n邀请码：'+code+'（24 小时内可用一次）\n想直接同步电脑用量，也可以在安装采集器时使用这个邀请码。';
+  const tip=pair?'用另一台设备扫码，或在登录页选「已有成员」输入配对码。':'将邀请信息发给新成员，由对方填写昵称。';
+  dialogHtml(pair?'添加我的设备':'邀请新成员','<p class="sub">'+tip+'</p>'+
+    (pair?'<div id="pair-qr" role="img" aria-label="新设备登录二维码" hidden></div>':'')+
+    '<div class="code'+(pair?' pair-digits':'')+'">'+esc(code)+'</div>'+
+    '<p class="sub">'+(pair?'20 分钟内可用一次，仅供本人使用。同步电脑用量时，在采集器安装窗口输入此码即可。':'24 小时内可用一次。')+'</p>'+
+    '<div class="actionrow"><button data-action="copy-code" class="btn primary">'+(pair?'复制配对码':'复制邀请信息')+'</button>'+
+    (pair?'<button class="btn" data-action="copy-link">复制登录链接</button>':'')+'</div>'+
+    '<textarea id="invite-text" class="copy-fallback" aria-label="复制内容" readonly hidden>'+esc(shared)+'</textarea>'+
+    '<p id="invite-status" class="sub" role="status"></p>');
+  const field=el('invite-text');
+  field.dataset.code=shared;
+  field.dataset.link=url.href;
+  if(pair && typeof window.makePairingQR==='function') {
+    try {
+      el('pair-qr').replaceChildren(window.makePairingQR(url.href));
+      el('pair-qr').hidden=false;
+    } catch {el('invite-status').textContent='二维码暂时无法显示，可以复制登录链接。';}
+  }
+}
+function editDevice(id,action) {
+  const owner=state.data.members.find(m=>m.devices.some(d=>d.id===id));
+  const device=owner?.devices.find(d=>d.id===id);
+  if(!device || device.revoked || (!state.user.admin && owner.id!==state.user.id))return;
+  if(action==='rename'){
+    dialogHtml('修改设备名称','<form id="rename-device" class="form" data-id="'+id+'">'+
+      '<label>设备名称<input name="name" maxlength="64" value="'+esc(device.name)+'" autocomplete="off" required></label>'+
+      '<p class="error" role="alert"></p><div class="row"><button type="submit" class="btn primary">保存</button>'+
+      '<button type="button" class="btn" data-action="close">取消</button></div></form>');
+    const input=el('rename-device').elements.name;
+    input.focus();
+    input.select();
+    return;
+  }
+  const browser=device.kind==='browser';
+  const prompt=browser?'移除后，这个浏览器将退出看板。':'撤销后，这台电脑会停止同步，已上传的用量会保留。';
+  dialogHtml(browser?'移除浏览器':'撤销设备密钥','<p class="sub">设备 <b>'+esc(device.name)+'</b> 属于 '+esc(owner.name)+'。'+prompt+'</p>'+
+    '<div class="actionrow"><button class="btn" data-action="close">取消</button>'+
+    '<button class="btn primary" data-action="confirm-revoke" data-id="'+id+'">'+(browser?'确认移除':'确认撤销')+'</button></div>');
+}
+function onlyBrowser() {
+  const active=player()?.devices?.filter(d=>!d.revoked)||[];
+  return active.length===1 && active[0].kind==='browser' && active[0].id===state.data.current_device_id;
 }
 document.addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-action]');if(!btn)return;
   const act=btn.dataset.action,id=btn.dataset.id,key=btn.dataset.key;
   btn.disabled=true;
   try {
+    if(act==='login-mode' && el('join-form')?.dataset.mode!==key) {
+      renderLogin('',key);
+      el('join-form').elements.code.focus();
+    }
     if(act==='start-browser'){
       try{await startBrowserLogin();}catch(error){const msg=el('login-error');if(msg)msg.textContent=error.message;else throw error;}
     }
     if(act==='recopy-request' && browserLogin)await copyBrowserRequest(browserLogin);
     if(act==='cancel-browser')renderLogin();
-    if(act==='logout'){await api('logout',{});signedOut();}
+    if(act==='logout' && onlyBrowser()){
+      dialogHtml('退出看板？','<p class="sub">这是你唯一登录的设备。建议先绑定另一台设备，否则退出后将无法自行登录。</p>'+
+        '<div class="actionrow"><button class="btn primary" data-action="pair">添加我的设备</button>'+
+        '<button class="textbtn" data-action="confirm-logout">仍然退出</button></div>');
+    } else if(act==='logout'||act==='confirm-logout'){await api('logout',{});signedOut();}
     if(act==='close')modal.close();
     if(act==='navigate'){state.page=key;render();}
     if(act==='refresh'){await refresh();toast('已刷新');}
@@ -349,35 +429,74 @@ document.addEventListener('click',async e=>{
       try {localStorage.setItem(noticeKey,btn.dataset.stamp);} catch {}
       render();
     }
-    if(act==='invite'||act==='pair'){const res=await api(act==='invite'?'invites':'pair-codes',{});showCode(res.code,act);}
-    if(act==='copy-code'){
+    if(act==='invite'||act==='pair'){
+      const generation=state.sessionId;
+      const res=await api(act==='invite'?'invites':'pair-codes',{});
+      if(generation===state.sessionId && state.user)showCode(res.code,act);
+    }
+    if(act==='copy-code'||act==='copy-link'){
       const field=el('invite-text');
-      const copied=await copyWithFallback(field.value,field);
-      el('invite-status').textContent=copied?'已复制。':help.copy;
+      const value=act==='copy-link'?field.dataset.link:field.dataset.code;
+      field.hidden=true;
+      const copied=await copyWithFallback(value,field);
+      if(field.isConnected)el('invite-status').textContent=copied?'已复制。':help.copy;
     }
-    if(act==='revoke'){
-      const owner=state.data.members.find(m=>m.devices.some(d=>String(d.id)===id));
-      const device=owner?.devices.find(d=>String(d.id)===id);
-      if(!device || device.revoked || (!state.user.admin && owner.id!==state.user.id))return;
-      dialogHtml('撤销设备密钥','<p class="sub">将撤销成员 <b>'+esc(owner.name)+'</b> 的设备 <b>'+esc(device.name)+'</b> 的上传密钥。此设备将停止同步，已上报的用量保留在成员统计中。</p><div class="actionrow"><button class="btn" data-action="close">取消</button><button class="btn primary" data-action="confirm-revoke" data-id="'+esc(id)+'">确认撤销</button></div>');
+    if(act==='rename'||act==='revoke')editDevice(Number(id),act);
+    if(act==='confirm-revoke'){
+      await api('revoke',{device_id:Number(id)});
+      modal.close();
+      if(state.data.current_device_id===Number(id))signedOut();
+      else {await refresh();toast('设备已移除');}
     }
-    if(act==='confirm-revoke'){await api('revoke',{device_id:Number(id)});modal.close();await refresh();toast('已撤销设备密钥');}
     if(act==='reload')location.reload();
   } catch(error){toast(error.message||'操作失败，请稍后重试');} finally{btn.disabled=false;}
 });
 document.addEventListener('submit',async e=>{
-  const form=e.target;if(form.id!=='device-code')return;e.preventDefault();
+  const form=e.target;
+  if(!['device-code','join-form','rename-device'].includes(form.id))return;
+  e.preventDefault();
   const submit=form.querySelector('button'),err=form.querySelector('.error');
   if(submit.disabled)return;
   submit.disabled=true;err.textContent='';
   try {
+    if(form.id==='rename-device'){
+      const name=form.elements.name.value.trim();
+      if(!name)throw new Error('请填写设备名称。');
+      await api('rename-device',{device_id:Number(form.dataset.id),name});
+      modal.close();
+      await refresh();
+      toast('设备名称已更新');
+      return;
+    }
     const code=form.elements.code.value.trim();
-    if(!/^[0-9A-HJKMNP-TV-Z]{12}$/i.test(code.replace(/[\s-]/g,'')))throw new Error('请输入电脑上显示的 12 位设备登录码。');
-    form.elements.code.value='';
-    state.user=(await api('device-login',{code})).user;
-    if(!state.user)throw new Error('登录未成功，请重新获取设备登录码。');
+    if(form.id==='join-form'){
+      const kind=form.dataset.mode;
+      if(!code)throw new Error(kind==='pair'?'请输入配对码。':'请输入邀请码。');
+      const payload={kind,code,device_name:browserName()};
+      if(kind==='invite'){
+        payload.name=form.elements.name.value.trim();
+        if(!payload.name)throw new Error('请填写昵称。');
+      }
+      state.user=(await api('join-browser',payload)).user;
+    }else{
+      if(!/^[0-9A-HJKMNP-TV-Z]{12}$/i.test(code.replace(/[\s-]/g,'')))throw new Error('请输入电脑上显示的 12 位设备登录码。');
+      state.user=(await api('device-login',{code})).user;
+    }
+    if(!state.user)throw new Error('登录未成功，请重试。');
+    cancelBrowserLogin();
+    state.page='overview';
     await refresh();
-  } catch(error){err.textContent=error.message||'操作失败，请稍后重试';} finally{submit.disabled=false;}
+  } catch(error){
+    if(state.user && form.id!=='rename-device')await init();
+    else if(form.isConnected && (form.id!=='rename-device'||modal.open))err.textContent=error.message||'操作失败，请稍后重试';
+    else toast(error.message);
+  } finally{submit.disabled=false;}
+});
+modal.addEventListener('close',()=>{
+  if(modal.open)return;
+  const paired=el('pair-qr');
+  el('dialogInner').replaceChildren();
+  if(paired && state.user)refresh().catch(error=>toast(error.message));
 });
 modal.addEventListener('click',e=>{
   if(e.target!==modal)return;
@@ -387,6 +506,18 @@ modal.addEventListener('click',e=>{
 async function init(){
   try {
     const params=new URLSearchParams(location.hash.slice(1));
+    const mode=params.has('pair')?'pair':params.has('invite')?'invite':null;
+    if(mode){
+      window.history.replaceState(null,'',location.pathname+location.search);
+      state.user=(await api('me')).user;
+      if(!state.user){
+        renderLogin('',mode,params.get(mode).slice(0,128));
+        return;
+      }
+      await refresh();
+      toast('这台设备已登录，链接仍可在其他设备使用。');
+      return;
+    }
     if(params.has('device-login')){
       const code=params.get('device-login');
       window.history.replaceState(null,'',location.pathname+location.search);
@@ -419,5 +550,5 @@ setInterval(()=>{if(state.user && !document.hidden && !modal.open)refresh().catc
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && state.user && !modal.open && Date.now()-state.loadedAt>60000)refresh().catch(e=>toast(e.message));
 });
-window.addEventListener('hashchange',()=>{if(location.hash.startsWith('#device-login='))init();});
+window.addEventListener('hashchange',()=>{if(/^#(device-login|pair|invite)=/.test(location.hash))init();});
 init();

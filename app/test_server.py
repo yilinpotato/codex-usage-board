@@ -363,6 +363,92 @@ class UsageServiceTest(unittest.TestCase):
         self.assertEqual(self.admin.get('/api/me').json['user']['name'],'小禾')
         self.assertEqual(self.user.get('/api/me').json['user']['name'],'guest')
 
+    def test_invite_then_pair_on_another_browser(self):
+        first, second = server.app.test_client(), server.app.test_client()
+        invite = self.admin.post('/api/invites',json={}).json['code']
+        request = dict(code=invite, name='guest', device_name='手机', kind='invite')
+        self.assertEqual(first.post('/api/join-browser',json=dict(request,kind='pair')).status_code,400)
+        self.assertEqual(first.post('/api/join-browser',json=request).status_code,409)
+        request['name']='晨晨'
+        new = first.post('/api/join-browser',json=request)
+        self.assertEqual(new.status_code,200)
+        self.assertEqual(set(new.json),{'user','device_id'})
+        self.assertIn('HttpOnly',new.headers['Set-Cookie'])
+        self.assertIn('Max-Age='+str(server.BROWSER_COOKIE_AGE),new.headers['Set-Cookie'])
+        self.assertEqual(second.post('/api/join-browser',json=request).status_code,400)
+        code = first.post('/api/pair-codes',json={}).json['code']
+        self.assertRegex(code,r'^[0-9]{10}$')
+        request = dict(code=code[:5]+'-'+code[5:], name='冒名', device_name='平板', kind='pair')
+        self.assertEqual(second.post('/api/join-browser',json=dict(request,kind='invite')).status_code,400)
+        paired = second.post('/api/join-browser',json=request).json
+        self.assertEqual(paired['user'],new.json['user'])
+        self.assertNotEqual(paired['device_id'],new.json['device_id'])
+        self.assertEqual(first.post('/api/enroll-device',json=request).status_code,400)
+        self.t+=4000
+        def devices(client):
+            members = client.get('/api/dashboard').json['members']
+            self.assertEqual(len(members),3)
+            return next(m for m in members if m['name']=='晨晨')['devices']
+        self.assertEqual([d['kind'] for d in devices(first)],['browser','browser'])
+        self.assertEqual(len(devices(self.admin)),2)
+        self.assertEqual(devices(self.user),[])
+        self.assertEqual(second.get('/api/dashboard').json['current_device_id'],paired['device_id'])
+        renamed = dict(device_id=paired['device_id'],name='我的平板')
+        self.assertEqual(first.post('/api/rename-device',json=renamed).status_code,200)
+        self.assertEqual(devices(second)[1]['name'],'我的平板')
+        self.assertEqual(self.user.post('/api/rename-device',json=renamed).status_code,404)
+        other = second.post('/api/pair-codes',json={}).json['code']
+        self.assertEqual(first.post('/api/revoke',json={'device_id':paired['device_id']}).status_code,200)
+        self.assertIsNone(second.get('/api/me').json['user'])
+        self.assertEqual(second.post('/api/join-browser',json=dict(request,code=other)).status_code,400)
+        self.assertEqual(len(devices(first)),1)
+        computer = self.device(first,'电脑')
+        self.assertEqual(self.sync(computer).status_code,200)
+        unused = first.post('/api/pair-codes',json={}).json['code']
+        self.assertEqual(first.post('/api/logout',json={}).status_code,200)
+        self.assertEqual(second.post('/api/join-browser',json=dict(request,code=unused)).status_code,400)
+        self.assertEqual([d['kind'] for d in devices(self.admin)],['collector'])
+
+    def test_pair_expiry_revocation_and_collector_compatibility(self):
+        other=server.app.test_client()
+        request=dict(device_name='书房',kind='pair')
+        issued=self.admin.post('/api/pair-codes',json={}).json
+        self.assertEqual(issued['expires'],self.t+1200)
+        self.t=issued['expires']
+        self.assertEqual(other.post('/api/join-browser',json=dict(request,code=issued['code'])).status_code,400)
+        code=self.admin.post('/api/pair-codes',json={}).json['code']
+        linked=other.post('/api/enroll-device',json=dict(request,code=code[:5]+' '+code[5:]))
+        self.assertEqual(linked.json['username'],'admin')
+        pending=self.admin.post('/api/pair-codes',json={}).json['code']
+        self.admin.post('/api/revoke',json={'device_id':self.admin_device['device_id']})
+        self.assertEqual(other.post('/api/enroll-device',json=dict(request,code=pending)).status_code,400)
+
+    def test_device_rename_scope_and_data_preservation(self):
+        desktop = self.device(self.user,'old')
+        request = dict(device_id=desktop['device_id'],name=' 新电脑 ')
+        self.assertEqual(self.sync(desktop,[self.use('t',self.t,5000)]).status_code,200)
+        for name in ('  ', 'n'*65, 'bad\nname', '\u007f', '\ud800'):
+            self.assertEqual(self.user.post('/api/rename-device',json=dict(request,name=name)).status_code,400)
+        self.assertEqual(server.app.test_client().post('/api/rename-device',json=request).status_code,401)
+        self.assertEqual(self.user.post('/api/rename-device',json=dict(request,device_id=self.admin_device['device_id'])).status_code,404)
+        self.assertEqual(self.user.post('/api/rename-device',json=request).json,
+                         dict(ok=True,name='新电脑',device_id=desktop['device_id']))
+        self.assertEqual(self.admin.post('/api/rename-device',json=dict(request,name='改名')).status_code,200)
+        self.assertEqual(self.sync(desktop).status_code,200)
+        dashboard=self.user.get('/api/dashboard').json
+        renamed=next(d for m in dashboard['members'] for d in m['devices'] if d['id']==desktop['device_id'])
+        self.assertEqual((renamed['name'],renamed['periods']['all']),('改名',5000))
+        self.user.post('/api/revoke',json=request)
+        self.assertEqual(self.admin.post('/api/rename-device',json=request).status_code,404)
+
+    def test_web_and_collector_race_for_one_pair_code(self):
+        code = self.user.post('/api/pair-codes',json={}).json['code']
+        def bind(route):
+            return server.app.test_client().post('/api/'+route,
+                    json=dict(code=code,kind='pair',device_name='one')).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(bind,['join-browser','enroll-device'])),[200,400])
+
     def test_invite_enrolls_once_and_recovers_interrupted_response(self):
         browser = server.app.test_client()
         code = self.admin.post('/api/invites',json={}).json['code']
