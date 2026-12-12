@@ -100,7 +100,7 @@ function renderLogin(message='',mode='invite',code='') {
   root.innerHTML='<section class="signin entry"><h1>'+(pair?'登录新设备':'用邀请码加入')+'</h1>'+
     '<div class="join-switch" role="group" aria-label="选择登录方式">'+switcher+'</div>'+
     '<form class="form" id="join-form" data-mode="'+mode+'">'+
-      (pair?'<p class="sub">'+(code?'确认后，这台设备会登录生成配对码的成员账号。':'在已登录的设备上打开「设备接入 → 添加我的设备」，扫描二维码或输入配对码。')+'</p>':'')+
+      (pair?'<p class="sub">'+(code?'确认后，这台设备会登录生成配对码的成员账号。':'在已登录的看板打开「设备接入 → 添加我的设备」，获取配对码。')+'</p>':'')+
       '<label>'+(pair?'配对码':'邀请码')+'<input name="code" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false" '+
         (pair?'inputmode="numeric" placeholder="10 位数字"':'placeholder="粘贴管理员发来的邀请码"')+' value="'+esc(code)+'"></label>'+
       (pair?'':'<label>昵称<input name="name" required maxlength="64" autocomplete="nickname" placeholder="大家怎么称呼你？"></label>')+
@@ -329,7 +329,7 @@ function devices() {
   return '<section class="devicecard device-actions"><div class="actionrow">'+
     '<button class="btn primary" data-action="pair">'+icon('pair')+'添加我的设备</button>'+
     (admin?'<button class="btn" data-action="invite">邀请新成员</button>':'')+'</div>'+
-    '<p class="sub">手机、平板或电脑都可以扫码登录。要同步电脑用量，请在采集器中输入配对码。</p>'+
+    '<p class="sub">换电脑查看看板，可用登录链接。要同步用量，请在安装采集器时输入配对码。</p>'+
     '<div class="actionrow">'+downloadLinks()+'</div></section>'+
     '<div class="sectionhead"><h2>成员设备</h2></div>'+groups;
 }
@@ -358,9 +358,8 @@ function showCode(code,kind) {
   url.hash=new URLSearchParams({[kind]:code}).toString();
   const shared=pair?code:'邀请你加入 Codex 额度看板。打开链接，填写昵称就能查看。\n'+url.href+
     '\n邀请码：'+code+'（24 小时内可用一次）\n想直接同步电脑用量，也可以在安装采集器时使用这个邀请码。';
-  const tip=pair?'用另一台设备扫码，或在登录页选「已有成员」输入配对码。':'将邀请信息发给新成员，由对方填写昵称。';
+  const tip=pair?'在另一台电脑上打开登录链接，或在登录页选「已有成员」输入配对码。':'将邀请信息发给新成员，由对方填写昵称。';
   dialogHtml(pair?'添加我的设备':'邀请新成员','<p class="sub">'+tip+'</p>'+
-    (pair?'<div id="pair-qr" role="img" aria-label="新设备登录二维码" hidden></div>':'')+
     '<div class="code'+(pair?' pair-digits':'')+'">'+esc(code)+'</div>'+
     '<p class="sub">'+(pair?'20 分钟内可用一次，仅供本人使用。同步电脑用量时，在采集器安装窗口输入此码即可。':'24 小时内可用一次。')+'</p>'+
     '<div class="actionrow"><button data-action="copy-code" class="btn primary">'+(pair?'复制配对码':'复制邀请信息')+'</button>'+
@@ -370,12 +369,6 @@ function showCode(code,kind) {
   const field=el('invite-text');
   field.dataset.code=shared;
   field.dataset.link=url.href;
-  if(pair && typeof window.makePairingQR==='function') {
-    try {
-      el('pair-qr').replaceChildren(window.makePairingQR(url.href));
-      el('pair-qr').hidden=false;
-    } catch {el('invite-status').textContent='二维码暂时无法显示，可以复制登录链接。';}
-  }
 }
 function editDevice(id,action) {
   const owner=state.data.members.find(m=>m.devices.some(d=>d.id===id));
@@ -494,7 +487,7 @@ document.addEventListener('submit',async e=>{
 });
 modal.addEventListener('close',()=>{
   if(modal.open)return;
-  const paired=el('pair-qr');
+  const paired=modal.querySelector('[data-action="copy-link"]');
   el('dialogInner').replaceChildren();
   if(paired && state.user)refresh().catch(error=>toast(error.message));
 });
