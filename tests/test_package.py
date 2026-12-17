@@ -19,6 +19,72 @@ from package_client import bundled_version, package_all
 
 
 class ClientPackagesTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell")
+    def test_legacy_pause_and_cancel_never_start_a_sync(self):
+        # A v1 device has no updater. Stop before any installation code and
+        # isolate all possible integrations, including the Windows task name.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / "CodexUsageSync"
+            device.mkdir()
+            binding = device / "device.json"
+            binding.write_bytes(b"fixture")
+            source = (ROOT / "app/client/install.ps1").read_text(encoding="utf-8-sig")
+            source = source.split("$existingTask = Get-CollectorTask", 1)
+            mock = r"""
+function Get-ScheduledTask {
+    [CmdletBinding()]param($TaskName,$TaskPath)
+    if ($TaskName -ne 'CodexUsageSync-fixture' -or $TaskPath -ne '\') {throw 'wrong task'}
+    $disabled = Test-Path -LiteralPath (Join-Path $installDir 'disabled')
+    $action = @{Execute=$pythonw;Arguments=('"{0}" sync' -f $collector)}
+    return @{Actions=@($action);State='Ready';Settings=@{Enabled=(-not $disabled)}}
+}
+function Disable-ScheduledTask {
+    param($TaskName,$TaskPath)
+    if ($TaskName -ne 'CodexUsageSync-fixture' -or $TaskPath -ne '\') {throw 'wrong task'}
+    New-Item -ItemType File -Path (Join-Path $installDir 'disabled')
+}
+function Unregister-ScheduledTask {throw 'unexpected uninstall'}
+"""
+            code = source[0] + mock + "$existingTask = Get-CollectorTask" + source[1].split(
+                "if (-not $bound -and -not $Server)", 1)[0] + "\nthrow 'unexpected install'"
+            code = code.replace("[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value", "'fixture'")
+            code = code.replace("HKCU:",tmp).replace(
+                "[Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)", "$env:LOCALAPPDATA")
+            script = root / "install.ps1"
+            script.write_text(code, encoding="utf-8-sig")
+            for answer in (b"6\nn\n", b"5\n", b"\n", b"5\n"):
+                result = subprocess.run(["powershell.exe","-NoProfile","-ExecutionPolicy","Bypass","-File",
+                                         str(script),"-ShowMenu"], env=dict(os.environ,LOCALAPPDATA=tmp),
+                                        cwd=root, input=answer, capture_output=True,timeout=20)
+                self.assertEqual(result.returncode, 0, (result.stdout,result.stderr))
+                self.assertEqual(binding.read_bytes(), b"fixture")
+                self.assertEqual((device/"disabled").exists(), answer != b"6\nn\n")
+
+    def test_mac_legacy_menu_before_runtime_or_network(self):
+        bash = (Path(os.getenv("ProgramFiles", "C:/Program Files"))/"Git/bin/bash.exe"
+                if os.name == "nt" else Path("/bin/bash"))
+        if not bash.is_file():
+            self.skipTest("requires bash")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / ".local/share/CodexUsageSync"
+            device.mkdir(parents=True)
+            (device / "device.json").touch()
+            app = root / "Library/Application Support/CodexUsageSync"
+            app.mkdir(parents=True)
+            (app / "mac_setup.py").touch()
+            (app / "run.sh").write_bytes(b'echo "$1"\n')
+            source = (ROOT / "app/client/macos/install.sh").read_text(encoding="utf-8")
+            menu = source[source.index('root="$HOME'):source.index('mkdir -p "$root"')]
+            script = menu.replace("-t 0", "1 == 1") + '\nexit 9\n'
+            for answer, action in (("5","stop"), ("6","uninstall"), ("",""), ("1","")):
+                result = subprocess.run([str(bash),"-c",script],env=dict(os.environ,HOME=tmp),
+                                        cwd=root,input=(answer+"\n").encode(),capture_output=True,timeout=10)
+                self.assertEqual(result.returncode, 9 if answer=="1" else 0, result.stderr)
+                if action:
+                    self.assertEqual(result.stdout.splitlines()[-1], action.encode())
+
     def test_downloads_work_when_built_on_either_operating_system(self):
         site = "https://board.example.com/codex-usage/"
         with TemporaryDirectory() as directory:

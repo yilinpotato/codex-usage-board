@@ -5,11 +5,18 @@ umask 077
 [[ "$(id -u)" != 0 ]] || { echo '请用自己的 Mac 账户运行，无需 sudo。' >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$HOME/Library/Application Support/CodexUsageSync"
-if [[ $# == 0 && -t 0 && -f "$HOME/.local/share/CodexUsageSync/device.json" && -f "$root/updater.py" && -f "$root/run.sh" ]]; then
-    printf '%s\n' '这台电脑已绑定。' '1  更新并同步（回车）' '2  打开看板' '3  确认浏览器登录' '4  显示登录码' '5  停止同步' '6  卸载同步'
+if [[ $# == 0 && -t 0 && -f "$HOME/.local/share/CodexUsageSync/device.json" && -f "$root/mac_setup.py" && -f "$root/run.sh" ]]; then
+    plist="$HOME/Library/LaunchAgents/io.github.codex-usage-board.sync.plist"
+    if [[ -f "$plist" ]]; then
+        printf '%s\n' '定时同步已开启。' '1  更新并同步（回车）'
+    else
+        printf '%s\n' '定时同步已暂停。' '1  恢复同步'
+    fi
+    printf '%s\n' '2  打开看板' '3  确认浏览器登录' '4  显示登录码' '5  暂停同步，保留绑定' '6  卸载本机采集器' '0  退出'
     read -r -p '请选择：' choice
     case "$choice" in
-        ''|1) ;;
+        '') [[ -f "$plist" ]] || exit 0 ;;
+        1) ;;
         2) exec /bin/bash "$root/run.sh" open ;;
         3) exec /bin/bash "$root/run.sh" approve ;;
         4) exec /bin/bash "$root/run.sh" login-code ;;

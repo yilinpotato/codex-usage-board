@@ -3,41 +3,28 @@
     [string]$CodexHome = $(if ($env:CODEX_HOME) {$env:CODEX_HOME} else {Join-Path $env:USERPROFILE '.codex'}),
     [ValidateRange(0,90)][int]$HistoryDays = 7,
     [switch]$IncludeUnscoped,
-    [switch]$ShowMenu
+    [switch]$ShowMenu,
+    [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
-$installDir = Join-Path $env:LOCALAPPDATA 'CodexUsageSync'
+$installDir = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'CodexUsageSync'))
+if ((Test-Path -LiteralPath $installDir) -and
+    ((Get-Item -LiteralPath $installDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw '采集器目录指向其他位置，请先检查该目录。'
+}
 $bound = Test-Path -LiteralPath (Join-Path $installDir 'device.json')
 $venv = Join-Path $installDir 'venv'
 $python = Join-Path $venv 'Scripts\python.exe'
 $launcher = Join-Path $installDir 'updater.py'
-if ($ShowMenu -and $bound) {
-    if ((Test-Path -LiteralPath $launcher -PathType Leaf) -and (Test-Path -LiteralPath $python -PathType Leaf)) {
-        Write-Host '这台电脑已绑定。'
-        Write-Host '1  更新并同步（回车）'
-        Write-Host '2  打开看板'
-        Write-Host '3  确认浏览器登录'
-        Write-Host '4  显示登录码'
-        $choice = (Read-Host '请选择').Trim()
-        if ($choice -notin @('', '1')) {
-            $operation = @{'2'='open';'3'='approve';'4'='login-code'}[$choice]
-            if (-not $operation) { Write-Host '已取消。'; exit 0 }
-            & $python -I $launcher $operation
-            exit $LASTEXITCODE
-        }
-    } else {
-        Write-Host '检测到旧版采集器，将保留原绑定并升级。'
-    }
-}
-if (-not $bound -and -not $Server) {
-    $addressFile = Join-Path $PSScriptRoot 'server-url.txt'
-    if (-not (Test-Path -LiteralPath $addressFile)) {
-        throw '从看板下载配置好的安装包，或用 install.ps1 -Server 指定看板的 HTTPS 地址。'
-    }
-    $Server = (Get-Content -Raw -Encoding UTF8 -LiteralPath $addressFile).Trim()
-    if (-not $Server) { throw '安装包缺少看板地址。' }
-}
-New-Item -Type Directory -Force $installDir | Out-Null
+$collector = Join-Path $installDir 'collector.py'
+$pythonw = Join-Path $venv 'Scripts\pythonw.exe'
+$taskName = 'CodexUsageSync-' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$appProtocol = 'HKCU:\Software\Classes\codex-usage'
+$appsKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexUsageSync'
+$manager = Join-Path $installDir 'manage.ps1'
+$manageCmd = '"{0}\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $env:SystemRoot,$manager
+$openArgs = ('-I "{0}" open' -f $launcher)
+
 function Test-CollectorRuntime([string]$RuntimeRoot) {
     $exe = Join-Path $RuntimeRoot 'Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
@@ -144,8 +131,9 @@ function Initialize-CollectorRuntime([string]$InstallDir) {
     }
 }
 
-function Backup-CollectorShortcuts([string]$DesktopPath, [string]$InstallRoot) {
+function Backup-CollectorShortcuts([string]$DesktopPath, [string]$InstallRoot, [switch]$Remove) {
     if (-not $DesktopPath -or -not (Test-Path -LiteralPath $DesktopPath -PathType Container)) { return }
+    if ((Get-Item -LiteralPath $DesktopPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
     $backup = Join-Path $InstallRoot 'previous-shortcuts'
     $windowed = Join-Path $InstallRoot 'venv\Scripts\pythonw.exe'
     $oldCollector = Join-Path $InstallRoot 'collector.py'
@@ -159,7 +147,7 @@ function Backup-CollectorShortcuts([string]$DesktopPath, [string]$InstallRoot) {
         try {
             $source = Join-Path $DesktopPath $name
             $destination = Join-Path $backup $name
-            if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Test-Path -LiteralPath $destination)) { continue }
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (-not $Remove -and (Test-Path -LiteralPath $destination))) { continue }
             if ((Get-Item -LiteralPath $source -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
             $shell = New-Object -ComObject WScript.Shell
             $shortcut = $shell.CreateShortcut($source)
@@ -170,6 +158,7 @@ function Backup-CollectorShortcuts([string]$DesktopPath, [string]$InstallRoot) {
                 $allowed = @(('"{0}" {1}' -f $oldCollector,$operation), ('-I "{0}" {1}' -f $updater,$operation))
                 if ($shortcut.TargetPath -ne $windowed -or $shortcut.Arguments -cnotin $allowed) { continue }
             }
+            if ($Remove) { [IO.File]::Delete($source); continue }
             $folder = [IO.Directory]::CreateDirectory($backup)
             if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
             # File.Move never overwrites a previous backup.
@@ -178,19 +167,165 @@ function Backup-CollectorShortcuts([string]$DesktopPath, [string]$InstallRoot) {
     }
 }
 
+function Get-CollectorTask {
+    $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue -ErrorVariable queryErrors
+    foreach ($problem in $queryErrors) {
+        if ($problem.CategoryInfo.Category -ne 'ObjectNotFound') { throw $problem }
+    }
+    if ($null -eq $task) { return }
+    # v1 called collector.py directly. Never disable a different same-name task.
+    $expected = @(('"{0}" sync' -f $collector), ('-I "{0}" sync' -f $launcher))
+    if (@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ne $pythonw -or
+        $task.Actions[0].Arguments -cnotin $expected) {
+        throw '同名计划任务不属于此采集器，已保留原任务。'
+    }
+    return $task
+}
+
+function Test-CollectorPaused($Task) {
+    return (-not $Task -or $Task.State -eq 'Disabled' -or $Task.Settings.Enabled -eq $false)
+}
+
+function Suspend-CollectorSync {
+    $task = Get-CollectorTask
+    if (-not (Test-CollectorPaused $task)) {
+        Disable-ScheduledTask -TaskName $taskName -TaskPath '\' | Out-Null
+    }
+    # Let an in-flight upload finish. The task stays disabled across logins.
+    Write-Host '定时同步已暂停。'
+    if ($task.State -eq 'Running') { Write-Host '正在上传的这一轮会正常结束。' }
+}
+
+function Remove-CollectorDirectory([string]$Name) {
+    $dir = [IO.Path]::GetFullPath((Join-Path $installDir $Name))
+    if ([IO.Path]::GetDirectoryName($dir) -ne $installDir -or $Name -notin @('collector-updates','venv','__pycache__')) {
+        throw '目录不属于采集器。'
+    }
+    if (-not [IO.Directory]::Exists($dir)) { return }
+    # PowerShell 5.1 may follow junctions on recursive deletion.
+    $pending = New-Object 'System.Collections.Generic.Stack[string]'
+    $pending.Push($dir)
+    while ($pending.Count) {
+        $path = $pending.Pop()
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+            Write-Host "目录含链接，已保留 $dir"
+            return
+        }
+        foreach ($child in [IO.Directory]::EnumerateDirectories($path)) { $pending.Push($child) }
+    }
+    [IO.Directory]::Delete($dir,$true)
+}
+
+function Uninstall-Collector {
+    Write-Host '卸载会清除这台电脑的绑定、待上传记录、日志和采集器。看板历史和 Codex 文件会保留。'
+    if ((Read-Host '确认卸载？输入 Y 继续，回车取消').Trim() -ne 'Y') { Write-Host '已取消。'; return }
+    Suspend-CollectorSync
+    $task = Get-CollectorTask
+    if ($task) {
+        if ($task.State -eq 'Running') { throw '同步尚未结束，已暂停后续任务。请稍后再选 6。' }
+        Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+    }
+    # A manual sync can also be running outside the scheduled task.
+    foreach ($name in @('runtime.lock','sync.lock')) {
+        $file = Join-Path $installDir $name
+        if ([IO.File]::Exists($file)) {
+            try { [IO.File]::Open($file,'Open','ReadWrite','None').Dispose() }
+            catch { throw '安装或同步尚未结束。请稍后再选 6。' }
+        }
+    }
+    $handler = "$appProtocol\shell\open\command"
+    if (Test-Path -LiteralPath $handler) {
+        $commands = @(('"{0}" "{1}" open' -f $pythonw,$collector), ('"{0}" {1}' -f $pythonw,$openArgs))
+        if ((Get-Item -LiteralPath $handler).GetValue('') -cin $commands) {
+            Remove-Item -LiteralPath $appProtocol -Recurse -Force
+        }
+    }
+    $backup = Join-Path $installDir 'previous-shortcuts'
+    Backup-CollectorShortcuts ([Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)) $installDir -Remove
+    Backup-CollectorShortcuts $backup $installDir -Remove
+    if ([IO.Directory]::Exists($backup) -and -not ([IO.File]::GetAttributes($backup) -band [IO.FileAttributes]::ReparsePoint)) {
+        try { [IO.Directory]::Delete($backup) } catch [IO.IOException] {}
+    }
+    foreach ($name in @('collector-updates','__pycache__','venv')) { Remove-CollectorDirectory $name }
+    if (Test-Path -LiteralPath $installDir -PathType Container) {
+        $files = @('device.json','device.new','enrollment.pending','enrollment.new','collector.py','updater.py',
+                   'runtime.lock','sync.lock','显示登录码.cmd')
+        foreach ($file in Get-ChildItem -LiteralPath $installDir -File -Force) {
+            if ($file.Name -in $files -or $file.Name -match '^(queue(-v2-[a-f0-9]{64})?\.sqlite3(-wal|-shm|-journal)?|sync\.log(\.\d+)?)$') {
+                [IO.File]::Delete($file.FullName)
+            }
+        }
+    }
+    if ((Test-Path -LiteralPath $appsKey) -and
+        (Get-ItemProperty -LiteralPath $appsKey).UninstallString -eq "$manageCmd -Uninstall") {
+        Remove-Item -LiteralPath $appsKey -Force
+    }
+    [IO.File]::Delete($manager)
+    if ([IO.Directory]::Exists($installDir)) {
+        try { [IO.Directory]::Delete($installDir) }
+        catch [IO.IOException] { Write-Host "其他文件已保留在 $installDir" }
+    }
+    Write-Host '已卸载本机采集器。若要让已登录的浏览器退出，请在看板「设备接入」撤销设备密钥。'
+}
+
+$existingTask = Get-CollectorTask
+$installed = $bound -or $existingTask -or (Test-Path -LiteralPath $collector -PathType Leaf)
+if ($Uninstall) {
+    if ($installed -or $PSCommandPath -eq $manager) { Uninstall-Collector }
+    else { Write-Host '未检测到本机采集器。' }
+    exit 0
+}
+if ($ShowMenu -and $installed) {
+    $paused = Test-CollectorPaused $existingTask
+    if ($paused) { Write-Host '定时同步已暂停。' } else { Write-Host '定时同步已开启。' }
+    if ($bound -and -not (Test-Path -LiteralPath $launcher)) { Write-Host '检测到旧版，暂停或卸载无需先升级。' }
+    if (-not $bound) { Write-Host '1  继续安装' }
+    elseif ($paused) { Write-Host '1  恢复同步' }
+    else { Write-Host '1  更新并同步（回车）' }
+    if ($bound) {
+        Write-Host '2  打开看板'
+        Write-Host '3  确认浏览器登录'
+        Write-Host '4  显示登录码'
+    }
+    Write-Host '5  暂停同步，保留绑定'
+    Write-Host '6  卸载本机采集器'
+    Write-Host '0  退出'
+    $choice = (Read-Host '请选择').Trim()
+    if ($choice -eq '5') {
+        Suspend-CollectorSync
+        Write-Host '绑定已保留。下次打开「安装同步」，选 1 恢复。'
+        exit 0
+    }
+    if ($choice -eq '6') { Uninstall-Collector; exit 0 }
+    if ($choice -ne '1' -and ($choice -ne '' -or $paused)) {
+        $operation = @{'2'='open';'3'='approve';'4'='login-code'}[$choice]
+        if (-not $bound -or -not $operation) { Write-Host '已取消。'; exit 0 }
+        $entry = if (Test-Path -LiteralPath $launcher) { $launcher } else { $collector }
+        & $python -I $entry $operation
+        exit $LASTEXITCODE
+    }
+}
+if (-not $bound -and -not $Server) {
+    $addressFile = Join-Path $PSScriptRoot 'server-url.txt'
+    if (-not (Test-Path -LiteralPath $addressFile)) {
+        throw '从看板下载配置好的安装包，或用 install.ps1 -Server 指定看板的 HTTPS 地址。'
+    }
+    $Server = (Get-Content -Raw -Encoding UTF8 -LiteralPath $addressFile).Trim()
+    if (-not $Server) { throw '安装包缺少看板地址。' }
+}
+New-Item -Type Directory -Force $installDir | Out-Null
 Initialize-CollectorRuntime $installDir
-$collector = Join-Path $installDir 'collector.py'
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'collector.py') -Destination $collector -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'updater.py') -Destination $launcher -Force
+if ($PSScriptRoot -ne $installDir) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'collector.py') -Destination $collector -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'updater.py') -Destination $launcher -Force
+    Copy-Item -LiteralPath $PSCommandPath -Destination $manager -Force
+}
 if (-not $bound) {
     $params = @('pair','--server',$Server,'--codex-home',$CodexHome,'--history-days',$HistoryDays)
     if ($IncludeUnscoped) { Write-Host '仅统计已确认属于共用账号的记录。' }
     & $python -I $launcher @params
     if ($LASTEXITCODE) { throw '绑定尚未完成，请按上方提示重新运行安装同步。' }
 }
-$pythonw = Join-Path $venv 'Scripts/pythonw.exe'
-$openArgs = ('-I "{0}" open' -f $launcher)
-$appProtocol = 'HKCU:\Software\Classes\codex-usage'
 New-Item -Path $appProtocol -Force | Out-Null
 Set-Item -LiteralPath $appProtocol -Value 'URL:Codex quota dashboard'
 New-ItemProperty -LiteralPath $appProtocol -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
@@ -202,8 +337,12 @@ $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(15) -Repetiti
 $logon = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
 $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
-$taskName = 'CodexUsageSync-' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($repeat,$logon) -Settings $settings -Principal $principal -Force | Out-Null
+New-Item -Path $appsKey -Force | Out-Null
+$appFields = @{ DisplayName='Codex 额度同步'; ModifyPath="$manageCmd -ShowMenu"; UninstallString="$manageCmd -Uninstall" }
+foreach ($field in $appFields.Keys) {
+    New-ItemProperty -LiteralPath $appsKey -Name $field -Value $appFields[$field] -PropertyType String -Force | Out-Null
+}
 try {
     Backup-CollectorShortcuts ([Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)) $installDir
 } catch { Write-Verbose '已保留旧版快捷方式。' }
@@ -214,4 +353,4 @@ if ($LASTEXITCODE) {
     Write-Host "日志在 $installDir\sync.log"
     exit 1
 }
-Write-Host '同步完成。再次打开「安装同步」，选 2 打开看板，选 3 确认浏览器登录。'
+Write-Host '同步完成。再次打开「安装同步」，选 2 打开看板，选 5 暂停，选 6 卸载。'

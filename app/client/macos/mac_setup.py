@@ -171,13 +171,13 @@ def install(source, server, codex_home):
     if scope.returncode:
         print("共用账号尚未确认。管理员可登录共用账号后再次运行安装。")
     configure_agent()
-    print("每 15 分钟同步一次。再次打开「安装同步」，选 2 打开看板，选 3 确认浏览器登录。")
+    print("每 15 分钟同步一次。再次打开「安装同步」，选 2 打开看板，选 5 暂停，选 6 卸载。")
 
 
 def stop():
     stop_live_job()
     PLIST.unlink(missing_ok=True)
-    print("定时同步已停止。重新运行「安装同步.command」可恢复。")
+    print("定时同步已暂停。重新打开「安装同步」，选 1 恢复。")
 
 
 def uninstall():

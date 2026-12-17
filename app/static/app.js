@@ -53,8 +53,8 @@ function signedOut() {
   modal.close();el('account').replaceChildren();renderLogin();
 }
 const clients=[
-  {os:'Windows',zip:'./downloads/codex-usage-client.zip?v=4'},
-  {os:'macOS',zip:'./downloads/codex-usage-macos.zip?v=4'},
+  {os:'Windows',zip:'./downloads/codex-usage-client.zip?v=5'},
+  {os:'macOS',zip:'./downloads/codex-usage-macos.zip?v=5'},
 ];
 const platform=navigator.platform||'';
 const help={
@@ -544,7 +544,7 @@ function devices() {
     '<button class="btn primary" data-action="pair">'+icon('pair')+'添加我的设备</button>'+
     (admin?'<button class="btn" data-action="invite">邀请新成员</button>':'')+'</div>'+
     '<p class="sub">只看用量可用登录链接。要同步这台电脑的用量，解压后双击「安装同步」。已绑定的电脑无需再次配对。</p>'+
-    '<div class="actionrow">'+downloadLinks()+'</div></section>'+
+    '<div class="actionrow">'+downloadLinks()+'<button class="textbtn" data-action="manage-sync">暂停或卸载同步</button></div></section>'+
     '<div class="sectionhead"><h2>成员设备</h2></div>'+groups;
 }
 function render() {
@@ -601,7 +601,7 @@ function editDevice(id,action) {
     return;
   }
   const browser=device.kind==='browser';
-  const prompt=browser?'移除后，这个浏览器将退出看板。':'撤销后，这台电脑会停止同步，已上传的用量会保留。';
+  const prompt=browser?'移除后，这个浏览器将退出看板。':'撤销后，看板不再接收这台电脑的用量，已上传的记录会保留。本机定时任务仍会运行。只想暂停时，请打开「安装同步」选 5。';
   dialogHtml(browser?'移除浏览器':'撤销设备密钥','<p class="sub">设备 <b>'+esc(device.name)+'</b> 属于 '+esc(owner.name)+'。'+prompt+'</p>'+
     '<div class="actionrow"><button class="btn" data-action="close">取消</button>'+
     '<button class="btn primary" data-action="confirm-revoke" data-id="'+id+'">'+(browser?'确认移除':'确认撤销')+'</button></div>');
@@ -630,6 +630,13 @@ document.addEventListener('click',async e=>{
         '<button class="textbtn" data-action="confirm-logout">仍然退出</button></div>');
     } else if(act==='logout'||act==='confirm-logout'){await api('logout',{});signedOut();}
     if(act==='close')modal.close();
+    if(act==='manage-sync') {
+      dialogHtml('暂停或卸载同步',
+        '<p class="sub">在要停用的电脑上双击「安装同步」。没有以下选项时，下载并解压新版即可。</p>'+
+        '<div class="form"><p><b>5　暂停同步</b><br>保留绑定，选 1 恢复。</p>'+
+        '<p><b>6　卸载</b><br>确认后清除本机绑定和未上传记录，保留看板历史。</p></div>'+
+        '<div class="actionrow">'+downloadLinks()+'</div>');
+    }
     if(act==='navigate'){state.page=key;render();}
     if(act==='refresh'){await refresh();toast('已刷新');}
     if(act==='dismiss-note'){
