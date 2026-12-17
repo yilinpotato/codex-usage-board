@@ -98,7 +98,7 @@ def history_shares(db, points, weights):
     if not points:
         return []
     # Keep a predecessor for the first visible point when history is truncated.
-    limit = 672 if 'slot' in points[0] else 200
+    limit = 30*24*4 if 'slot' in points[0] else 200
     visible = points[-limit:]
     previous = points[-limit-1] if len(points)>limit else None
     spans = []

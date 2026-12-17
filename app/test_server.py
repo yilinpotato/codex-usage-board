@@ -78,6 +78,21 @@ class UsageServiceTest(unittest.TestCase):
         self.assertEqual(details()['collector_version'],4)
         self.assertEqual(details()['periods']['all'],12)
 
+    def test_thirty_day_history_and_archive_boundary(self):
+        day=86400
+        cutoff=(self.t+28800)//day*day-28800-29*day
+        with server.app.app_context(),server.db() as conn:
+            conn.executemany("INSERT INTO scoped_snapshots VALUES(?,10080,10,?,'live',?)",
+                [(t,t+day,self.tag) for t in [cutoff-1]+list(range(cutoff,self.t,900))])
+        url='/api/dashboard?interval=15&days=30'
+        page=self.admin.get(url).json
+        self.assertEqual(page['history_older'],cutoff)
+        self.assertEqual(len(page['history']),len(range(cutoff,self.t,900)))
+        self.assertEqual(page['history'][-1]['ts'],cutoff)
+        older=self.admin.get(url+'&before='+str(cutoff)).json
+        self.assertIsNone(older['history_older'])
+        self.assertEqual([r['ts'] for r in older['history']],[cutoff-1])
+
     def test_half_hour_balances_and_nonoverlapping_pies(self):
         start=self.t//1800*1800-7200
         end=self.t+900

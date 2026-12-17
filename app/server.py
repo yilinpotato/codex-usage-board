@@ -762,12 +762,16 @@ def distribution(minutes, current):
                   first_observed=first['ts'],source=latest['source'],attribution=attribution)
     return window, stats
 
-def recent_changes(minutes, weights=None, interval=0):
+def recent_changes(minutes, weights=None, interval=0, bounds=None):
     if minutes is None:
         return []
     # Avoid building a window-function result for a multi-year history on every render.
-    recent = db().execute("""SELECT ts,reset,used,source FROM scoped_snapshots WHERE minutes=?
-             ORDER BY ts DESC,(source='live') DESC,reset DESC,used DESC LIMIT 6000""",(minutes,)).fetchall()
+    query = "SELECT ts,reset,used,source FROM scoped_snapshots WHERE minutes=?"
+    order = " ORDER BY ts DESC,(source='live') DESC,reset DESC,used DESC"
+    if bounds:
+        recent = db().execute(query+" AND ts>=? AND ts<?"+order,(minutes,*bounds))
+    else:
+        recent = db().execute(query+order+" LIMIT 6000",(minutes,))
     prev = None
     group = []
     # Two devices can report different values for one timestamp; the live
@@ -874,12 +878,27 @@ def dashboard():
             row['token_share'] = row['tokens']/item['cycle']['tokens'] if item['cycle']['tokens'] else 0.0
         item['cycle']['models'] = models
     window = results[selected][0] if selected else None
+    history,older,bounds=[],None,None
+    interval={'15':900,'30':1800,'60':3600}.get(request.args.get('interval'),0)
+    if latest_window:
+        minutes=latest_window['minutes']
+        if interval and request.args.get('days')=='30':
+            # Calendar days in Beijing. Archive pages skip fully empty months.
+            midnight=(current+28800)//86400*86400-28800+86400
+            before=request.args.get('before',default=midnight,type=int)
+            if not 0<before<=midnight:
+                fail(400,'记录范围无效')
+            bounds=(before-30*86400,before)
+            prior=db().execute('SELECT max(ts) FROM scoped_snapshots WHERE minutes=? AND ts<?',
+                               (minutes,bounds[0])).fetchone()[0]
+            if prior is not None:
+                older=min(bounds[0],(prior+28800)//86400*86400-28800+86400)
+        history=recent_changes(minutes,latest_window['attribution']['weights'],interval,bounds)
     return jsonify(now=current,user=public_user(g.user),current_device_id=g.user['device_id'],
                    cycle=window,pending_reset=pending_reset,
                    windows={k:v[0] for k,v in results.items()},members=list(users.values()),
-                   history=recent_changes(latest_window['minutes'],latest_window['attribution']['weights'],
-                                          interval={'15':900,'30':1800,'60':3600}.get(request.args.get('interval'),0))
-                           if latest_window else [])
+                   history=history,history_older=older)
+
 
 def main():
     parser = argparse.ArgumentParser()

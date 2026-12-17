@@ -4,7 +4,7 @@ const el = (id) => document.getElementById(id);
 const root = el('root');
 const modal = el('modal');
 const state = {
-  user: null, data: null, page: 'overview',
+  archives: [], user: null, data: null, page: 'overview',
   pinnedMember: null, sessionId: 0, requestId: 0, loadedAt: 0,
 };
 const icons = {
@@ -49,7 +49,7 @@ async function api(path,payload) {
 }
 function signedOut() {
   cancelBrowserLogin();
-  state.sessionId++;state.user=null;state.data=null;state.pinnedMember=null;state.page='overview';
+  state.archives=[];state.sessionId++;state.user=null;state.data=null;state.pinnedMember=null;state.page='overview';
   modal.close();el('account').replaceChildren();renderLogin();
 }
 const clients=[
@@ -165,7 +165,7 @@ async function pollBrowserLogin(flow) {
 }
 async function refresh() {
   const generation=state.sessionId, id=++state.requestId;
-  const data=await api('dashboard?interval=15');
+  const data=await api('dashboard?interval=15&days=30');
   if(generation!==state.sessionId || id!==state.requestId) return;
   state.data=data;state.user=data.user;state.loadedAt=Date.now();render();
 }
@@ -287,13 +287,21 @@ document.addEventListener('keydown',e=>{
     state.pinnedMember=null;showMember(null);
   }
 });
+function historyPage(){return state.archives.at(-1)||state.data;}
+
 function historyView() {
-  if(!state.data.history.length)return '<p class="empty">暂无额度记录。</p>';
-  return '<figure class="history-chart" aria-labelledby="history-title">'+
+  const page=historyPage(),old=state.archives.length;
+  const pager=page.history_older||old?'<div class="row wrap history-pages">'+
+    (page.history_older?'<button class="textbtn" data-action="older">← 更早记录</button>':'')+
+    (old?'<span class="sub">'+dt(page.now-30*86400+1).slice(0,5)+' – '+dt(page.now).slice(0,5)+'</span>'+
+      '<button class="textbtn" data-action="newer">较新记录 →</button>'+
+      (old>1?'<button class="textbtn" data-action="present">回到近 30 天</button>':''):'')+'</div>':'';
+  if(!page.history.length)return pager+'<p class="empty">近 30 天暂无额度记录。</p>';
+  return pager+'<figure class="history-chart" aria-labelledby="history-title">'+
     '<figcaption class="between wrap"><div class="row wrap"><h2 id="history-title">剩余额度</h2>'+
     '<span class="sub">每小时一柱 · 北京时间</span></div>'+
     '<div class="history-range" role="group" aria-label="记录范围">'+
-    '<button type="button" data-range="all">全部记录</button><button type="button" data-range="latest">最近一轮</button></div></figcaption>'+
+    '<button type="button" data-range="all">近 30 天</button><button type="button" data-range="latest">最近一轮</button></div></figcaption>'+
     '<div class="history-graph"></div><div class="history-readout"></div>'+
     '<div class="history-popover" id="history-tip" role="tooltip" hidden></div></figure>';
 }
@@ -333,23 +341,26 @@ function historyDelta(h,prev) {
   return change===0?'与上次持平':(change>0?'+':'−')+Math.abs(change).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 个百分点';
 }
 
+// Align longer buckets to Beijing midnight rather than UTC midnight.
+function historyFloor(ts,step){return Math.floor((ts+28800)/step)*step-28800;}
+
 function historyInterval(samples,now,width){
   const last=samples.at(-1);
   const end=Math.max(last.ts,Math.min(now,last.reset-1));
-  for(const step of [900,1800]){
-    const count=Math.floor(end/step)-Math.floor(samples[0].ts/step)+1;
-    if(count*26<=width)return step;
+  for(const step of [900,1800,3600,7200,10800,14400]){
+    const count=(historyFloor(end,step)-historyFloor(samples[0].ts,step))/step+1;
+    if(count*(step<3600?18:12)<=width)return step;
   }
-  return 3600;
+  return 21600;
 }
 
 function historyTimeline(samples,now,step){
-  const floor=t=>Math.floor(t/step)*step;
+  const floor=t=>historyFloor(t,step);
   const groups=new Map();
   for(const sample of samples){
     const slot=floor(sample.ts);
     let group=groups.get(slot);
-    if(!group || Math.abs(sample.reset-group.last.reset)>120){
+    if(!group){
       group={last:sample,members:new Map(),total:0};
       groups.set(slot,group);
     }
@@ -368,9 +379,8 @@ function historyTimeline(samples,now,step){
     const rollover=rows.length>0 && Math.abs(reset-rows.at(-1).reset)>120;
     const shares=group?.total?Array.from(group.members.values(),m=>({...m,share:m.share/group.total}))
       .sort((a,b)=>b.share-a.share):[];
-    const start=rollover && rows.at(-1).reset<slot+step?Math.max(slot,rows.at(-1).reset):slot;
-    rows.push({slot,ts:group?.last.ts??start,reset,used,remaining:100-used,rollover,shares,
-      idle:!group,share_start:start,share_end:slot+step,ongoing:slot+step>now});
+    rows.push({slot,ts:group?.last.ts??slot,reset,used,remaining:100-used,rollover,shares,
+      idle:!group,share_start:slot,share_end:slot+step,ongoing:slot+step>now});
   }
   for(const [slot,group] of groups){
     const prev=rows.at(-1),h=group.last;
@@ -388,21 +398,23 @@ function historyTimeline(samples,now,step){
 }
 
 function drawHistory(chart,restore={}) {
-  const all=state.data.history.slice().reverse();
+  const page=historyPage(),all=page.history.slice().reverse();
   let latest=0;
   for(let i=1;i<all.length;i++)if(Math.abs(all[i].reset-all[i-1].reset)>120)latest=i;
-  const recent=restore.range==='latest';
+  const recent=!!latest && !state.archives.length && restore.range==='latest';
   const samples=recent?all.slice(latest):all;
-  const choose=()=>historyInterval(samples,state.data.now,chart.clientWidth-46);
+  const width=()=>Math.max(1,chart.clientWidth-(matchMedia('(max-width: 640px)').matches?36:46));
+  const choose=()=>historyInterval(samples,page.now,width());
   const step=choose();
-  chart.querySelector('figcaption .sub').textContent=(step===3600?'每小时':'每 '+step/60+' 分钟')+'一柱 · 北京时间';
-  const rows=historyTimeline(samples,state.data.now,step);
+  chart.querySelector('figcaption .sub').textContent=(step===3600?'每小时':step>3600?'每 '+step/3600+' 小时':'每 '+step/60+' 分钟')+'一柱 · 北京时间';
+  const rows=historyTimeline(samples,page.now,step);
   const end=rows.length-1;
+  const stride=Math.max(1,Math.ceil(68*rows.length/width()));
   let lastDate='';
   function tick(slot){
-    if((slot-rows[0].slot)%(step*4))return '';
+    if((slot-rows[0].slot)%(step*stride))return '';
     const [date,time]=dt(slot).split(' ');
-    const text=time+(date===lastDate?'':'<br>'+date);
+    const text=step*stride%86400===0?date:time+(date===lastDate?'':'<br>'+date);
     lastDate=date;
     return '<span class="history-tick" aria-hidden="true">'+text+'</span>';
   }
@@ -411,19 +423,19 @@ function drawHistory(chart,restore={}) {
   const tip=chart.querySelector('.history-popover');
   tip.hidden=true;
   const range=chart.querySelector('.history-range');
-  range.hidden=!latest;
+  range.hidden=!latest || !!state.archives.length;
   for(const btn of range.children){
     btn.setAttribute('aria-pressed',String(btn.dataset.range===(recent?'latest':'all')));
     btn.onclick=()=>drawHistory(chart,{range:btn.dataset.range});
   }
   // Keep a fixed scale so the same balance has the same height in both views.
   const levels=[100,80,60,40,20,0];
-  let lastMark=-3;
+  let lastMark=-Infinity;
   const columns=rows.map((h,i)=>{
     const delta=historyDelta(h,rows[i-1]);
     const label=dt(h.ts)+'，剩余 '+percent(h.remaining)+'，已用 '+percent(h.used)+'，'+delta+'，预计重置 '+dt(h.reset);
     const mark=h.rollover && i>0;
-    const showLabel=mark && i-lastMark>=3;
+    const showLabel=mark && i-lastMark>=Math.max(3,Math.ceil(stride/2));
     if(showLabel)lastMark=i;
     return '<button type="button" class="history-bar" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
       (mark?'<span aria-hidden="true" class="history-reset">'+(showLabel?'<b>重置</b>':'')+'</span>':'')+
@@ -517,8 +529,9 @@ function drawHistory(chart,restore={}) {
   chart.onkeydown=e=>{if(e.key==='Escape')show(selected);};
   let followLatest=restore.left==null;
   function fit(){
-    const minWidth=parseFloat(getComputedStyle(plot).getPropertyValue('--column-width'));
-    plot.style.width=Math.max(scroll.clientWidth,rows.length*minWidth)+'px';
+    const plotWidth=Math.max(scroll.clientWidth,rows.length*2);
+    plot.style.width=plotWidth+'px';
+    plot.style.setProperty('--gap',Math.max(1,Math.min(4,Math.round(plotWidth/rows.length*.22)))+'px');
     if(followLatest)scroll.scrollLeft=scroll.scrollWidth;
   }
   fit();
@@ -530,7 +543,7 @@ function drawHistory(chart,restore={}) {
   };
   new ResizeObserver((entries,observer)=>{
     if(!scroll.isConnected)return observer.disconnect();
-    if(choose()!==step){
+    if(choose()!==step || Math.ceil(68*rows.length/width())!==stride){
       observer.disconnect();
       drawHistory(chart,{...historyPosition(),range:recent?'latest':'all'});
       return;
@@ -605,7 +618,7 @@ function render() {
   const snapshot=d.cycle;
   const updated=page==='overview'&&snapshot?'<span class="sub">'+sourceLabel(snapshot.source)+' · '+dt(snapshot.observed)+' 更新</span>':'';
   root.innerHTML='<div class="pagehead between"><h1>'+head+'</h1><div class="sync row">'+updated+'<button class="iconbtn" data-action="refresh" aria-label="刷新用量" title="刷新用量">'+icon('refresh')+'</button></div></div>'+content;
-  if(previous && d.history.length)drawHistory(root.querySelector('.history-chart'),previous);
+  if(previous && historyPage().history.length)drawHistory(root.querySelector('.history-chart'),previous);
   if(page==='overview' && state.pinnedMember)showMember(state.pinnedMember);
 }
 function dialogHtml(title,body) {
@@ -682,7 +695,18 @@ document.addEventListener('click',async e=>{
         '<p><b>卸载</b><br>打开「安装同步」选 6。确认后清除本机绑定和未上传记录，保留看板历史。</p></div>'+
         '<div class="actionrow">'+downloadLinks()+'</div>');
     }
-    if(act==='navigate'){state.page=key;render();}
+    if(act==='navigate'){state.archives=[];state.page=key;render();}
+    if(act==='older'){
+      const current=historyPage(),before=current.history_older,generation=state.sessionId;
+      const data=await api('dashboard?interval=15&days=30&before='+before);
+      if(generation!==state.sessionId || state.page!=='history' || historyPage().history_older!==before)return;
+      state.archives.push({history:data.history,history_older:data.history_older,now:before-1});
+      render();
+    }
+    if(act==='newer'||act==='present'){
+      if(act==='newer')state.archives.pop();else state.archives=[];
+      render();
+    }
     if(act==='refresh'){await refresh();toast('已刷新');}
     if(act==='dismiss-note'){
       const noticeKey='codex-usage.notice.'+state.user.id;

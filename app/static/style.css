@@ -73,6 +73,7 @@ a {color:var(--blue);text-underline-offset:3px}
 .history-chart figcaption {border-bottom:2px solid var(--ink);padding-bottom:13px;gap:10px}
 .history-chart h2 {font-size:20px;letter-spacing:-.035em}
 .history-chart figcaption .row {align-items:baseline;gap:6px 14px}
+.history-pages {gap:16px;margin-bottom:12px}
 .history-range {border:1px solid var(--ink)}
 .history-range button {border:0;background:none;color:var(--ink);padding:6px 12px;font-size:13px;font-weight:bold}
 .history-range button:hover {background:var(--yellow)}
@@ -81,14 +82,14 @@ a {color:var(--blue);text-underline-offset:3px}
 .history-axis,.history-lines {display:flex;flex-direction:column;justify-content:space-between;height:var(--height)}
 .history-axis {margin-top:var(--top);line-height:0;text-align:right;padding-right:10px;font-size:12px;color:var(--muted)}
 .history-scroll {overflow-x:auto;scrollbar-width:thin;scrollbar-color:#99958a transparent;overscroll-behavior-x:contain}
-.history-plot {--column-width:20px;position:relative;overflow:clip;padding:var(--top) 0 52px}
+.history-plot {position:relative;overflow:clip;padding:var(--top) 0 52px}
 .history-lines {position:absolute;top:var(--top);left:0;right:0;pointer-events:none}
 .history-lines i {height:1px;background:var(--soft)}
 .history-lines i:last-child {background:var(--ink)}
 .history-bars {display:flex;height:var(--height);align-items:stretch}
 .history-bar {border:0;margin:0;padding:0;position:relative;flex:1 1 0;min-width:0;display:flex;justify-content:center;align-items:flex-end;background:none;color:var(--ink);font-size:12px}
 .history-bar:focus-visible {outline:2px solid var(--ink);outline-offset:-2px}
-.history-fill {height:var(--level);width:calc(100% - 9px);background:var(--blue)}
+.history-fill {height:var(--level);width:calc(100% - var(--gap,3px));max-width:48px;background:var(--blue)}
 .history-value,.history-tick {position:absolute;white-space:nowrap;pointer-events:none}
 .history-tick {top:calc(100% + 9px);line-height:1.4;color:var(--muted)}
 .history-value {display:none;bottom:calc(var(--level) + 5px);left:50%;background:var(--yellow);padding:1px 6px;font-weight:bold;z-index:2;font-size:13px}
@@ -228,7 +229,6 @@ dialog .sub {margin:14px 0}
   .history-chart h2 {font-size:17px}
   .history-chart figcaption .sub {font-size:11px}
   .history-range button {font-size:12px;padding:6px 8px}
-  .history-plot {--column-width:24px}
   .history-axis {padding-right:7px;font-size:11px}
   .history-readout {display:grid;grid-template-columns:auto auto 1fr;gap:4px 12px;padding:12px 0;font-size:12px}
   .history-readout strong {font-size:15px}
