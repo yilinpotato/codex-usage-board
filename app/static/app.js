@@ -302,6 +302,7 @@ function historyPie(h) {
   const shares=(h.shares||[]).filter(m=>num(m.share) && m.share>0 && m.share<=1);
   const start=dt(h.share_start),end=dt(h.share_end===h.ts+1?h.ts:h.share_end||h.ts);
   const period=h.share_start?start+' – '+(start.slice(0,5)===end.slice(0,5)?end.slice(6):end):end;
+  if(h.idle)return '<strong>本段消耗 0%</strong><div class="history-period">'+period+'</div>';
   const header='<strong>本段消耗占比 · 估算</strong><div class="history-period">'+period+'</div>';
   if(!shares.length)return header+'<p class="sub">这段时间没有可归属用量</p>';
   // Keep each member's colour stable when their rank changes between columns.
@@ -332,22 +333,47 @@ function historyDelta(h,prev) {
   return change===0?'与上次持平':(change>0?'+':'−')+Math.abs(change).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 个百分点';
 }
 
+// Fill unsampled half hours for display only. Keep measured snapshots intact.
+function historyTimeline(samples,now){
+  const points=[];
+  function fill(start,end,used,reset){
+    for(let slot=start;slot<end;slot+=1800){
+      points.push({slot,ts:slot,used,reset,idle:true,share_start:slot,share_end:Math.min(slot+1800,now)});
+      // Long runs are folded below. Avoid expanding months of offline time.
+      if(end-slot>5400)slot=end-3600;
+    }
+  }
+  for(const sample of samples){
+    const prev=points.at(-1);
+    if(prev && sample.slot>prev.slot+1800){
+      const start=prev.slot+1800;
+      const changed=Math.abs(sample.reset-prev.reset)>120;
+      const boundary=changed?Math.min(sample.slot,Math.max(start,Math.floor(prev.reset/1800)*1800)):sample.slot;
+      fill(start,boundary,prev.used,prev.reset);
+      fill(boundary,sample.slot,0,sample.reset);
+    }
+    points.push(sample);
+  }
+  const last=points.at(-1);
+  const until=Math.min(Math.floor(now/1800)*1800,Math.floor((last.reset-1)/1800)*1800);
+  fill(last.slot+1800,until+1800,last.used,last.reset);
+  return points;
+}
+
 function historySlots(points) {
   const rows=[];
   for(let i=0;i<points.length;){
-    const first=points[i],prev=points[i-1];
-    const missing=prev?(first.slot-prev.slot)/1800-1:0;
-    if(missing>0)first.gap={count:missing,missing:true,start:prev.slot+1800,end:first.slot};
+    const first=points[i];
     rows.push(first);
     let j=i;
     while(j+1<points.length){
       const next=points[j+1];
-      if(next.rollover || next.varied || next.used!==first.used || next.slot!==points[j].slot+1800)break;
+      if(next.rollover || next.varied || next.used!==first.used)break;
       j++;
     }
-    if(j-i>=3){
-      const last=points[j];
-      last.gap={count:j-i,missing:false,start:first.slot,end:last.slot};
+    const last=points[j],count=(last.slot-first.slot)/1800;
+    if(count>2){
+      last.gap={count,start:first.slot,end:last.slot};
       rows.push(last);
     }else rows.push(...points.slice(i+1,j+1));
     i=j+1;
@@ -360,20 +386,20 @@ function gapExtra(gap) {
   return 7*Math.log2(gap.count);
 }
 
-function historyGap(gap,previous,tick) {
+function historyGap(gap,previous) {
   if(!gap)return '';
   const period=dt(gap.start)+' – '+dt(gap.end);
-  const detail=(gap.missing?'无记录':'额度未变')+' · '+gap.count/2+' 小时';
-  const balance=(gap.missing?'上次剩余 ':'剩余 ')+percent(previous.remaining);
+  const detail='消耗 0% · '+gap.count/2+' 小时';
+  const balance='剩余 '+percent(previous.remaining);
   const label=period+'，'+detail+'，'+balance;
   return '<button type="button" class="history-gap" aria-label="'+esc(label)+'" '+
     'style="--level:'+previous.remaining+'%;flex-basis:'+gapExtra(gap)+'px">'+
     '<span class="history-fill" aria-hidden="true"></span>'+
-    (gap.count===1?tick(gap.start):'')+'</button>';
+    '</button>';
 }
 
 function drawHistory(chart,restore={}) {
-  const points=state.data.history.slice().reverse();
+  const points=historyTimeline(state.data.history.slice().reverse(),state.data.now);
   let latest=0;
   const all=points.map((h,i)=>{
     // Match the server's two-minute tolerance for reset timestamp corrections.
@@ -416,11 +442,11 @@ function drawHistory(chart,restore={}) {
     const mark=h.rollover && i>0;
     const showLabel=mark && i-lastMark>=3;
     if(showLabel)lastMark=i;
-    if(h.gap && h.gap.count>1){
+    if(h.gap){
       tickStart=h.slot;
       lastDate='';
     }
-    return historyGap(h.gap,rows[i-1],tick)+'<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
+    return historyGap(h.gap,rows[i-1])+'<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
       (mark?'<span aria-hidden="true" class="history-reset">'+(showLabel?'<b>重置</b>':'')+'</span>':'')+
       '<span class="history-fill" aria-hidden="true"></span>'+
       '<span class="history-value" aria-hidden="true">'+percent(h.remaining)+'</span>'+
