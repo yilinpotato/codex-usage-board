@@ -59,6 +59,73 @@ class UsageServiceTest(unittest.TestCase):
     def use(self,rid,ts,tokens):
         return {'id':rid,'ts':ts,'input':tokens-1,'cached':2,'output':1}
 
+    def test_legacy_payload_mentions_upgrade_and_preserves_binding(self):
+        device=self.admin_device
+        headers={'Authorization':'Bearer '+device['token'],'User-Agent':'CodexUsageSync/1'}
+        def legacy():
+            return self.admin.post('/api/sync',headers=headers,json={'usage':[self.use('old',self.t,19)]})
+        def details():
+            return next(d for m in self.admin.get('/api/dashboard').json['members']
+                        for d in m['devices'] if d['id']==device['device_id'])
+        failed=legacy()
+        self.assertEqual(failed.status_code,409)
+        self.assertEqual(failed.json['error_code'],'client_outdated')
+        self.assertEqual(details()['collector_version'],1)
+        self.assertIsNone(details()['last_sync'])
+        self.assertEqual(details()['periods']['all'],0)
+        self.assertEqual(self.sync(device,[self.use('new',self.t,12)],collector_version=4).status_code,200)
+        self.assertEqual(legacy().status_code,409)
+        self.assertEqual(details()['collector_version'],4)
+        self.assertEqual(details()['periods']['all'],12)
+
+    def test_history_members_weighted_within_each_change_across_devices(self):
+        a=self.admin_device
+        b=self.device(self.user,'first')
+        c=self.device(self.user,'second')
+        t=self.t
+        end=t+900
+        samples=[dict(self.snap(t-offset,end,used),source='live') for offset,used in
+                 [(200,1),(180,1),(100,6),(50,9),(10,10)]]
+        self.assertEqual(self.sync(a,[self.use('first',t-200,40),
+                         dict(self.use('a',t-100,50),model='high'),self.use('after',t,60)],samples).status_code,200)
+        self.assertEqual(self.sync(b,[self.use('b',t-181,30),self.use('b2',t-99,10)]).status_code,200)
+        self.assertEqual(self.sync(c,[dict(self.use('c',t-121,20),estimate=[300,end])]).status_code,200)
+        with patch('attribution.model_weights',return_value={'high':2}):
+            history=self.user.get('/api/dashboard').json['history']
+        self.assertEqual(len(history),4)
+        empty,single,multi,initial=history
+        self.assertEqual(empty['shares'],[])
+        self.assertEqual(single['shares'],[dict(id=self.guestid,name='guest',tokens=10,share=1)])
+        self.assertEqual(multi['share_start'],t-200)
+        self.assertEqual(multi['estimated_tokens'],20)
+        self.assertEqual([m['tokens'] for m in multi['shares']],[50,50])
+        self.assertEqual([m['name'] for m in multi['shares']],['admin','guest'])
+        self.assertAlmostEqual(multi['shares'][0]['share'],2/3)
+        self.assertAlmostEqual(multi['shares'][1]['share'],1/3)
+        self.assertEqual(initial['shares'][0]['tokens'],40)
+
+    def test_history_rollover_and_first_visible_interval(self):
+        t=self.t
+        samples=[self.snap(t-300,t-201,80)]
+        samples.extend(self.snap(t-201+i,t-201+300*60,i%90) for i in range(202))
+        self.assertEqual(self.sync(self.admin_device,[self.use(str(i),t-201+i,12)
+                                 for i in (-1,0,1,2,201)],samples).status_code,200)
+        history=self.admin.get('/api/dashboard').json['history']
+        self.assertEqual(len(history),200)
+        self.assertEqual(history[-1]['share_start'],t-200)
+        self.assertEqual(history[-1]['shares'][0]['tokens'],12)
+        self.assertEqual(history[0]['shares'][0]['tokens'],12)
+
+    def test_history_uses_reset_second_at_start_of_new_cycle(self):
+        t=self.t
+        samples=[self.snap(t-90,t-60,90),self.snap(t-25,t-60+18000,4),self.snap(t,t-59+18000,5)]
+        self.assertEqual(self.sync(self.admin_device,[self.use(str(i),t-i,12) for i in (61,60,26,25,0)],samples).status_code,200)
+        last,after,before=self.admin.get('/api/dashboard').json['history']
+        self.assertEqual(last['shares'][0]['tokens'],12)
+        self.assertEqual(after['share_start'],t-60)
+        self.assertEqual(after['shares'][0]['tokens'],36)
+        self.assertEqual(before['shares'],[])
+
     def test_account_heartbeat_preserves_privacy_and_validates_before_writing(self):
         device=self.admin_device['device_id']
         headers={'Authorization':'Bearer '+self.admin_device['token']}

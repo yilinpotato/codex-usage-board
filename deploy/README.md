@@ -38,7 +38,7 @@ sudo python3 deploy/install.py --host board.example.com --existing-proxy --admin
 
 首次绑定管理员设备前，先在这台电脑上登录要统计的共用 ChatGPT 账号，再按安装提示确认。已有看板升级后沿用之前绑定的账号。
 
-Windows 与 Mac 每 6 小时从本看板的 `downloads/collector-release.json` 检查更新。v2 会自动升级到 v3，无需重装或修改 Codex。只有不支持自动更新的旧版需要手动安装一次新版。发布修改过的采集器时，递增 `app/client/updater.py` 中的 `BUNDLED_VERSION`，再重新部署。
+Windows 与 Mac 从 v2 起每 6 小时从本看板的 `downloads/collector-release.json` 检查更新。v1 缺少账号校验字段，可能提示 `Shared-account mismatch`。下载新包并解压到新文件夹，运行一次 **安装同步** 即可沿用原绑定。发布新版时同步更新 `BUNDLED_VERSION`、`COLLECTOR_VERSION` 和下载文件名中的版本号。
 
 升级后可在 **设备接入** 查看上报的版本。v3 补录历史用量时优先看逐次请求的扣费账号。缺少账号时，只有会话由共用账号创建、同一请求相邻两条记录的用量完全相同、重置时间与共用账号实测值一致，才会标为「估算归属」并计入。信息冲突或不足就跳过。无需手动导入旧表。
 

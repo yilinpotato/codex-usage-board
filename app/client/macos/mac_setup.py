@@ -141,9 +141,6 @@ def install(source, server, codex_home):
         collector = source.parent / "collector.py"
     files = {"collector.py": collector, "updater.py": collector.with_name("updater.py"),
              "mac_setup.py": source / "mac_setup.py", "run.sh": source / "run.sh"}
-    for name in LAUNCHERS:
-        filename = name + ".command"
-        files[filename] = source / filename
     for path in files.values():
         if not path.is_file():
             raise RuntimeError(f"缺少 {path.name}，请完整解压下载包后运行。")
@@ -167,9 +164,6 @@ def install(source, server, codex_home):
         pairing = subprocess.run(command, env=dict(os.environ, SSL_CERT_FILE=str(ca)))
         if pairing.returncode:
             raise RuntimeError("设备尚未绑定。处理上方提示后，再运行安装同步即可继续。")
-    for name in LAUNCHERS:
-        filename = name + ".command"
-        write(SHORTCUTS / filename, (source / filename).read_bytes(), 0o700)
     # The first administrator confirms the shared Codex login in Terminal.
     # Later installs find the server's pinned account without asking again.
     scope = subprocess.run([sys.executable, "-I", str(ROOT / "updater.py"), "bind-account"],
@@ -177,7 +171,7 @@ def install(source, server, codex_home):
     if scope.returncode:
         print("共用账号尚未确认。管理员可登录共用账号后再次运行安装。")
     configure_agent()
-    print(f"同步间隔为 15 分钟。启动看板和确认登录可在 Finder 中打开 {SHORTCUTS}。")
+    print("每 15 分钟同步一次。再次打开「安装同步」，选 2 打开看板，选 3 确认浏览器登录。")
 
 
 def stop():

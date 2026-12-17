@@ -319,6 +319,17 @@ class CollectorTest(unittest.TestCase):
                     c.post(settings, "api/sync", {})
                 network.return_value.open.assert_called_once()
 
+    def test_sync_conflicts_report_specific_recovery_without_echoing_server_output(self):
+        for code, label in [('scope_conflict','工作区'),('client_outdated','采集器版本过旧'),
+                            ('anchor_missing','额度快照'),('scope_missing','管理员'),
+                            ('row_conflict','来源'),('unknown','版本')]:
+            data=json.dumps({'error_code':code,'error':'do not print untrusted details'}).encode()
+            err=c.error.HTTPError('https://example.test/',409,'',{},io.BytesIO(data))
+            with self.subTest(code=code),patch.object(c,'request_json',side_effect=err):
+                with self.assertRaisesRegex(RuntimeError,label) as failure:
+                    c.post({'server':'https://example.test/'},'api/sync',{})
+                self.assertNotIn('untrusted',str(failure.exception))
+
     def test_probe_timeout_rechecks_identity_before_retrying_quota(self):
         settings = dict(self.settings, home=str(c.DATA_DIR))
         account = {"account":{"type":"chatgpt"}, "workspaceRouting":{"chatgptAccountId":"acct"}}

@@ -53,28 +53,16 @@ function signedOut() {
   modal.close();el('account').replaceChildren();renderLogin();
 }
 const clients=[
-  {os:'Windows',zip:'./downloads/codex-usage-client.zip'},
-  {os:'macOS',zip:'./downloads/codex-usage-macos.zip'},
+  {os:'Windows',zip:'./downloads/codex-usage-client.zip?v=4'},
+  {os:'macOS',zip:'./downloads/codex-usage-macos.zip?v=4'},
 ];
 const platform=navigator.platform||'';
-function loginHelp() {
-  if(/^Mac/.test(platform) && navigator.maxTouchPoints<2)return {
-    open:'在已绑定的 Mac 上，打开「~/Applications/Codex 额度看板」里的「启动看板.command」。',
-    confirm:'打开「~/Applications/Codex 额度看板」里的「确认看板登录.command」',
-    code:'打开「显示登录码.command」',copy:'请按 ⌘C 复制选中的内容。',
-  };
-  if(/^Win/.test(platform))return {
-    open:'在已绑定的电脑上，双击桌面「Codex 额度看板」即可打开。',
-    confirm:'双击这台电脑桌面的「确认看板登录」',
-    code:'在解压的安装包中打开「显示登录码.cmd」',copy:'请按 Ctrl+C 复制选中的内容。',
-  };
-  return {
-    open:'在已绑定的电脑上打开看板。Windows 用桌面「Codex 额度看板」，Mac 用「启动看板.command」。',
-    confirm:'在已绑定的电脑上运行「确认看板登录」，Mac 请打开「确认看板登录.command」',
-    code:'在电脑上打开「Codex 看板登录码」或 Mac 的「显示登录码.command」',copy:'请手动复制选中的内容。',
-  };
-}
-const help=loginHelp();
+const help={
+  open:'在已绑定的电脑上双击「安装同步」，选 2 打开看板。',
+  confirm:'重新打开「安装同步」，选 3 确认浏览器登录',
+  code:'在「安装同步」里选 4 ',
+  copy:/^Mac/.test(platform)?'请按 ⌘C 复制选中的内容。':'请按 Ctrl+C 复制选中的内容。',
+};
 function downloadLinks() {
   return clients.map(({os,zip})=>'<a class="btn" href="'+zip+'" download>'+icon('download')+'下载 '+os+' 采集器</a>').join('');
 }
@@ -306,9 +294,35 @@ function historyView() {
     '<span class="sub">每次变化一柱 · 北京时间</span></div>'+
     '<div class="history-range" role="group" aria-label="记录范围">'+
     '<button type="button" data-range="all">全部记录</button><button type="button" data-range="latest">最近一轮</button></div></figcaption>'+
-    '<div class="history-graph"></div><div class="history-readout"></div></figure>'+
-    '<details class="history-table"><summary>查看明细</summary><div class="tablewrap">'+
-    '<table class="data"><thead><tr><th>观测时间（北京时间）</th><th>本轮占用</th><th>剩余</th><th>预计重置</th><th>来源</th></tr></thead><tbody></tbody></table></div></details>';
+    '<div class="history-graph"></div><div class="history-readout"></div>'+
+    '<div class="history-popover" id="history-tip" role="tooltip" hidden></div></figure>';
+}
+
+function historyPie(h) {
+  const shares=(h.shares||[]).filter(m=>num(m.share) && m.share>0 && m.share<=1);
+  const start=dt(h.share_start),end=dt(h.ts);
+  const period=h.share_start?start+' – '+(start.slice(0,5)===end.slice(0,5)?end.slice(6):end):end;
+  const header='<strong>本段消耗占比 · 估算</strong><div class="history-period">'+period+'</div>';
+  if(!shares.length)return header+'<p class="sub">这段时间没有可归属用量</p>';
+  // Keep each member's colour stable when their rank changes between columns.
+  const palette=['var(--blue)','#d43b2d','var(--yellow)','#067b68','#82529c','#dc7637','#5294ad'];
+  const colors=shares.map((m,i)=>{
+    const key=Number.isSafeInteger(m.id) && m.id>0?m.id-1:i;
+    return palette[key]||'hsl('+Math.round(key*137.508%360)+' 55% 41%)';
+  });
+  let offset=0;
+  const sectors=shares.map((m,i)=>{
+    const next=i===shares.length-1?100:Math.min(100,offset+m.share*100);
+    const segment=colors[i]+' '+offset+'% '+next+'%';
+    offset=next;
+    return segment;
+  });
+  const legend=shares.map((m,i)=>
+    '<li><i aria-hidden="true" style="background:'+colors[i]+'"></i><span>'+esc(m.name)+
+    '</span><b>'+(m.share<.0001?'&lt;0.01%':percent(m.share*100))+'</b></li>').join('');
+  const fill=shares.length===1?colors[0]:'conic-gradient('+sectors.join(',')+')';
+  return header+'<div class="history-split"><span class="history-pie" aria-hidden="true" style="background:'+fill+'"></span>'+
+    '<ul class="history-legend">'+legend+'</ul></div>';
 }
 
 function historyDelta(h,prev) {
@@ -353,7 +367,8 @@ function drawHistory(chart,restore={}) {
   const step=[1,2,5,10,15,20].find(n=>peak<=5*n) || 20;
   const graph=chart.querySelector('.history-graph');
   const readout=chart.querySelector('.history-readout');
-  const table=root.querySelector('.history-table');
+  const tip=chart.querySelector('.history-popover');
+  tip.hidden=true;
   const range=chart.querySelector('.history-range');
   range.hidden=!latest;
   for(const btn of range.children){
@@ -379,8 +394,6 @@ function drawHistory(chart,restore={}) {
     '<div class="history-scroll"><div class="history-plot">'+
     '<div class="history-lines" aria-hidden="true">'+levels.map(()=>'<i></i>').join('')+'</div>'+
     '<div class="history-bars" role="group" aria-label="逐次额度，左右方向键切换记录">'+columns+'</div></div></div>';
-  table.querySelector('tbody').innerHTML=rows.slice().reverse().map(h=>
-    '<tr><td>'+dt(h.ts)+(h.rollover?' <small>新一轮</small>':'')+'</td><td>'+percent(h.used)+'</td><td>'+percent(100-h.used)+'</td><td>'+dt(h.reset)+'</td><td>'+sourceLabel(h.source)+'</td></tr>').join('');
   const scroll=graph.querySelector('.history-scroll');
   const plot=scroll.querySelector('.history-plot');
   const bars=Array.from(graph.querySelectorAll('.history-bar'));
@@ -403,27 +416,51 @@ function drawHistory(chart,restore={}) {
     labels.forEach((node,i)=>node.style.visibility=inside[i]?'visible':'hidden');
     tag.style.visibility=rect.right>box.left && rect.left<box.right?'visible':'hidden';
     tag.style.transform='translateX('+shift+'px)';
+    if(!tip.hidden && getComputedStyle(tip).position==='absolute'){
+      const frame=chart.getBoundingClientRect();
+      const gap=30,w=tip.offsetWidth,h=tip.offsetHeight;
+      const left=x+w+gap<=box.right?x+gap:x-w-gap;
+      const y=bars[active].querySelector('.history-fill').getBoundingClientRect().top;
+      tip.style.left=Math.max(0,Math.min(frame.width-w,left-frame.left))+'px';
+      tip.style.top=Math.max(box.top,Math.min(box.bottom-h,y-h/2))-frame.top+'px';
+      tip.style.visibility=tag.style.visibility;
+    }else tip.style.visibility='';
   }
-  function show(i){
-    if(i===active)return;
-    if(active>=0)bars[active].classList.remove('active');
+  function show(i,reveal=false){
+    if(i===active && reveal===!tip.hidden)return;
+    if(active>=0){
+      bars[active].classList.remove('active');
+      bars[active].removeAttribute('aria-describedby');
+    }
     bars[i].classList.add('active');
     active=i;
     const h=rows[i];
+    tip.hidden=!reveal;
+    tip.classList.remove('pinned');
+    if(reveal){
+      tip.innerHTML=historyPie(h);
+      bars[i].setAttribute('aria-describedby',tip.id);
+    }
     placeLabels();
     readout.innerHTML='<span>'+dt(h.ts)+'</span><span>已用 <strong>'+percent(h.used)+'</strong></span>'+
       '<span>剩余 <strong>'+percent(100-h.used)+'</strong></span><span class="history-delta">'+historyDelta(h,rows[i-1])+'</span>'+
       '<span class="sub">预计重置 '+dt(h.reset)+'</span>';
   }
-  function select(i){
+  function select(i,reveal=true){
     bars[selected].tabIndex=-1;
     selected=i;
     bars[i].tabIndex=0;
-    show(i);
+    show(i,reveal);
   }
   bars.forEach((bar,i)=>{
-    bar.onpointerenter=e=>{if(e.pointerType==='mouse')show(i);};
-    bar.onfocus=bar.onclick=()=>select(i);
+    bar.onpointerenter=e=>{if(e.pointerType==='mouse' && !tip.classList.contains('pinned'))show(i,true);};
+    bar.onfocus=()=>select(i);
+    bar.onclick=()=>{
+      select(i);
+      // A long legend must stay put while the pointer crosses other columns to scroll it.
+      const list=tip.querySelector('.history-legend');
+      if(list && list.scrollHeight>list.clientHeight)tip.classList.add('pinned');
+    };
     bar.onkeydown=e=>{
       const next={ArrowLeft:i-1,ArrowRight:i+1,Home:0,End:end}[e.key];
       if(!num(next))return;
@@ -431,7 +468,12 @@ function drawHistory(chart,restore={}) {
       bars[Math.max(0,Math.min(end,next))].focus();
     };
   });
-  scroll.onpointerleave=()=>show(selected);
+  scroll.onpointerleave=e=>{
+    if(e.pointerType==='mouse' && !tip.contains(e.relatedTarget))show(selected);
+  };
+  chart.onpointerleave=e=>{if(e.pointerType==='mouse')show(selected);};
+  chart.onfocusout=e=>{if(!tip.contains(e.relatedTarget))show(selected);};
+  chart.onkeydown=e=>{if(e.key==='Escape')show(selected);};
   let followLatest=restore.left==null;
   function fit(){
     const minWidth=parseFloat(getComputedStyle(plot).getPropertyValue('--column-width'));
@@ -441,7 +483,7 @@ function drawHistory(chart,restore={}) {
   }
   fit();
   if(!followLatest)scroll.scrollLeft=restore.left;
-  select(selected);
+  select(selected,false);
   scroll.onscroll=()=>{
     followLatest=scroll.scrollWidth-scroll.scrollLeft-scroll.clientWidth<2;
     placeLabels();
@@ -462,7 +504,7 @@ function historyPosition() {
   const atEnd=scroller.scrollLeft+scroller.clientWidth>=scroller.scrollWidth-2;
   return {range:root.querySelector('[data-range][aria-pressed="true"]').dataset.range,
     selected:focus||bar.nextElementSibling?Number(bar.dataset.ts):null,focus,
-    left:atEnd?null:scroller.scrollLeft,open:root.querySelector('.history-table').open};
+    left:atEnd?null:scroller.scrollLeft};
 }
 function deviceRow(dev,canManage) {
   const current=state.data.current_device_id===dev.id;
@@ -482,7 +524,9 @@ function deviceRow(dev,canManage) {
   const accountLabel={shared:'已登录共用账号',other:'正在使用其他账号',signed_out:'未登录 ChatGPT',unavailable:'暂未识别账号'}[dev.account_status];
   const lastAccount=accountLabel&&!dev.revoked?' · <span title="账号核对时间 '+esc(dt(dev.account_checked_at))+'">同步时'+accountLabel+'</span>':'';
   const version=num(dev.collector_version)?'采集器 v'+dev.collector_version+(dev.collector_version>=3?' · 自动更新':''):'版本暂未上报';
-  const updateHint=edit && !num(dev.collector_version) && dev.last_sync && currentTime()-dev.last_sync>6*3600?
+  const updateHint=edit && dev.collector_version===1?
+    '<p class="device-meta">这个版本需要更新。请在这台电脑下载新版，解压后双击「安装同步」，无需重新配对。</p>':
+    edit && !num(dev.collector_version) && dev.last_sync && currentTime()-dev.last_sync>6*3600?
     '<p class="device-meta">若旧版不支持自动更新，下载新版安装一次即可，原绑定会保留。</p>':'';
   return '<div class="managed-device between wrap"><div>'+heading+'<p class="device-meta">'+usage+'</p>'+lifetime+
     '<span class="sub device-meta">最近同步 '+dt(dev.last_sync)+lastAccount+(edit?' · '+version:'')+'</span>'+updateHint+'</div>'+
@@ -499,7 +543,7 @@ function devices() {
   return '<section class="devicecard device-actions"><div class="actionrow">'+
     '<button class="btn primary" data-action="pair">'+icon('pair')+'添加我的设备</button>'+
     (admin?'<button class="btn" data-action="invite">邀请新成员</button>':'')+'</div>'+
-    '<p class="sub">换电脑查看看板，可用登录链接。要同步用量，请在安装采集器时输入配对码。</p>'+
+    '<p class="sub">只看用量可用登录链接。要同步这台电脑的用量，解压后双击「安装同步」。已绑定的电脑无需再次配对。</p>'+
     '<div class="actionrow">'+downloadLinks()+'</div></section>'+
     '<div class="sectionhead"><h2>成员设备</h2></div>'+groups;
 }
@@ -516,10 +560,7 @@ function render() {
   const snapshot=d.cycle;
   const updated=page==='overview'&&snapshot?'<span class="sub">'+sourceLabel(snapshot.source)+' · '+dt(snapshot.observed)+' 更新</span>':'';
   root.innerHTML='<div class="pagehead between"><h1>'+head+'</h1><div class="sync row">'+updated+'<button class="iconbtn" data-action="refresh" aria-label="刷新用量" title="刷新用量">'+icon('refresh')+'</button></div></div>'+content;
-  if(previous && d.history.length){
-    drawHistory(root.querySelector('.history-chart'),previous);
-    root.querySelector('.history-table').open=!!previous.open;
-  }
+  if(previous && d.history.length)drawHistory(root.querySelector('.history-chart'),previous);
   if(page==='overview' && state.pinnedMember)showMember(state.pinnedMember);
 }
 function dialogHtml(title,body) {

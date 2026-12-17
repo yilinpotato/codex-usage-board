@@ -35,7 +35,7 @@ DATA_DIR = (Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" and os.getenv("L
 SETTINGS = DATA_DIR / "device.json"
 DEFAULT_HOME = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
 WINDOWS = (300, 10080)
-COLLECTOR_VERSION = 3
+COLLECTOR_VERSION = 4
 LOG = logging.getLogger("sync")
 KEYCHAIN_MARKER = "macos-keychain:v1"
 MODEL_SLUG = re.compile(
@@ -201,17 +201,24 @@ def post(settings, route, body):
         with exc:
             if exc.code == 401 and route in ("api/device-login-code", "api/browser-approve"):
                 raise RuntimeError("设备绑定已失效。请在看板中确认设备状态后重新配对。") from None
-            if exc.code == 409 and route in ("api/sync", "api/account-scope"):
-                raise RuntimeError("共享账号校验失败，本次数据未上传。请确认看板绑定的账号。") from None
-            enrollment_error = None
-            if route == "api/enroll-device" and exc.code in (409, 422):
+            reason = None
+            if exc.code in (409, 422):
                 try:
                     details = json.loads(exc.read(4096))
-                    if isinstance(details, dict):
-                        enrollment_error = details.get("error_code")
+                    if isinstance(details, dict) and isinstance(details.get("error_code"), str):
+                        reason = details["error_code"]
                 except ValueError:
                     pass
-            raise ServerError(exc.code, route, enrollment_error) from None
+            if exc.code == 409 and route in ("api/sync", "api/account-scope"):
+                messages = {
+                    "client_outdated": "采集器版本过旧。请从看板重新下载安装同步，原有绑定会保留。",
+                    "scope_missing": "管理员还没有确认看板的共用账号。",
+                    "scope_conflict": "当前账号与看板的共用账号不符，请检查 Codex 登录的工作区。",
+                    "row_conflict": "本批记录包含其他账号或无法确认来源的记录，未上传。",
+                    "anchor_missing": "尚未收到匹配的共用账号额度快照，稍后会自动重试。",
+                }
+                raise RuntimeError(messages.get(reason, "服务器暂未接受这批记录，请检查采集器和看板的版本。")) from None
+            raise ServerError(exc.code, route, reason) from None
 
 
 def mac_script(source):
@@ -267,7 +274,7 @@ def device_login_code(*, manual=False):
 
 def show_device_login_code():
     if sys.stdout is None or not sys.stdout.isatty():
-        raise RuntimeError("请在本机终端或通过桌面「Codex 看板登录码」查看一次性登录码。")
+        raise RuntimeError("请在本机终端打开「安装同步」，选择 4 显示登录码。")
     target, code = device_login_code(manual=True)
     print(f"请在 {target.geturl()} 的「设备登录码」栏填入下面一行，再点击「在此浏览器登录」：\n")
     print(code)

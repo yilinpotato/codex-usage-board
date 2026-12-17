@@ -93,6 +93,54 @@ def model_weights(samples, as_of):
     return dict(zip(names,weights))
 
 
+def history_shares(db, points, weights):
+    """Add each change's member mix in one chronological sweep, then show newest first."""
+    if not points:
+        return []
+    # Keep a predecessor for the first visible point when history is truncated.
+    visible = points[-200:]
+    previous = points[-201] if len(points)>200 else None
+    spans = []
+    for point in visible:
+        cutoff = point['reset'] - point['window_minutes']*60
+        same = previous and abs(point['reset']-previous['reset'])<=120
+        if same:
+            lower = previous['ts']+1
+        else:
+            # Include requests at the reset second but never revisit a previous column.
+            if previous and abs(previous['reset']-cutoff)<=120 and previous['reset']<=point['ts']:
+                cutoff = previous['reset']
+            lower = max(cutoff,previous['ts']+1 if previous else 0)
+        point['share_start'] = previous['ts'] if same else (lower if lower<=point['ts'] else None)
+        point['shares'] = []
+        spans.append(lower)
+        previous = point
+    stream = iter(db.execute("""
+        SELECT a.ts,d.user_id,u.name,a.model,a.input+a.output AS tokens,a.estimate_minutes
+        FROM attributable_usage a JOIN devices d ON d.id=a.device_id JOIN users u ON u.id=d.user_id
+        WHERE a.ts BETWEEN ? AND ? ORDER BY a.ts""",(min(spans),visible[-1]['ts'])))
+    event = next(stream,None)
+    for point,lower in zip(visible,spans):
+        members = {}
+        estimated = 0
+        while event is not None and event['ts']<=point['ts']:
+            if event['ts']>=lower and event['tokens']>0:
+                member = members.setdefault(event['user_id'],dict(id=event['user_id'],name=event['name'],
+                                                                  tokens=0,share=0.0))
+                member['tokens'] += event['tokens']
+                member['share'] += weights.get(event['model'],1.0)*event['tokens']
+                if event['estimate_minutes'] is not None:
+                    estimated += event['tokens']
+            event = next(stream,None)
+        total = sum(m['share'] for m in members.values())
+        if total:
+            for member in members.values():
+                member['share'] /= total
+            point['shares'] = sorted(members.values(),key=lambda m:(-m['share'],m['id']))
+            point['estimated_tokens'] = estimated
+    return visible[::-1]
+
+
 def allocate(db, minutes, covered, observed, start, end, distributable):
     totals = list(db.execute("""
         SELECT device_id,model,SUM(input+output) tokens,

@@ -2,11 +2,33 @@
     [string]$Server,
     [string]$CodexHome = $(if ($env:CODEX_HOME) {$env:CODEX_HOME} else {Join-Path $env:USERPROFILE '.codex'}),
     [ValidateRange(0,90)][int]$HistoryDays = 7,
-    [switch]$IncludeUnscoped
+    [switch]$IncludeUnscoped,
+    [switch]$ShowMenu
 )
 $ErrorActionPreference = 'Stop'
 $installDir = Join-Path $env:LOCALAPPDATA 'CodexUsageSync'
 $bound = Test-Path -LiteralPath (Join-Path $installDir 'device.json')
+$venv = Join-Path $installDir 'venv'
+$python = Join-Path $venv 'Scripts\python.exe'
+$launcher = Join-Path $installDir 'updater.py'
+if ($ShowMenu -and $bound) {
+    if ((Test-Path -LiteralPath $launcher -PathType Leaf) -and (Test-Path -LiteralPath $python -PathType Leaf)) {
+        Write-Host '这台电脑已绑定。'
+        Write-Host '1  更新并同步（回车）'
+        Write-Host '2  打开看板'
+        Write-Host '3  确认浏览器登录'
+        Write-Host '4  显示登录码'
+        $choice = (Read-Host '请选择').Trim()
+        if ($choice -notin @('', '1')) {
+            $operation = @{'2'='open';'3'='approve';'4'='login-code'}[$choice]
+            if (-not $operation) { Write-Host '已取消。'; exit 0 }
+            & $python -I $launcher $operation
+            exit $LASTEXITCODE
+        }
+    } else {
+        Write-Host '检测到旧版采集器，将保留原绑定并升级。'
+    }
+}
 if (-not $bound -and -not $Server) {
     $addressFile = Join-Path $PSScriptRoot 'server-url.txt'
     if (-not (Test-Path -LiteralPath $addressFile)) {
@@ -122,12 +144,43 @@ function Initialize-CollectorRuntime([string]$InstallDir) {
     }
 }
 
+function Backup-CollectorShortcuts([string]$DesktopPath, [string]$InstallRoot) {
+    if (-not $DesktopPath -or -not (Test-Path -LiteralPath $DesktopPath -PathType Container)) { return }
+    $backup = Join-Path $InstallRoot 'previous-shortcuts'
+    $windowed = Join-Path $InstallRoot 'venv\Scripts\pythonw.exe'
+    $oldCollector = Join-Path $InstallRoot 'collector.py'
+    $updater = Join-Path $InstallRoot 'updater.py'
+    $links = @{
+        'Codex 额度看板.lnk' = 'open'
+        '确认看板登录.lnk' = 'approve'
+        'Codex 看板登录码.lnk' = 'login-code'
+    }
+    foreach ($name in $links.Keys) {
+        try {
+            $source = Join-Path $DesktopPath $name
+            $destination = Join-Path $backup $name
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Test-Path -LiteralPath $destination)) { continue }
+            if ((Get-Item -LiteralPath $source -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut($source)
+            $operation = $links[$name]
+            if ($operation -eq 'login-code') {
+                if ($shortcut.TargetPath -ne (Join-Path $InstallRoot '显示登录码.cmd') -or $shortcut.Arguments -cne '') { continue }
+            } else {
+                $allowed = @(('"{0}" {1}' -f $oldCollector,$operation), ('-I "{0}" {1}' -f $updater,$operation))
+                if ($shortcut.TargetPath -ne $windowed -or $shortcut.Arguments -cnotin $allowed) { continue }
+            }
+            $folder = [IO.Directory]::CreateDirectory($backup)
+            if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            # File.Move never overwrites a previous backup.
+            [IO.File]::Move($source, $destination)
+        } catch { Write-Verbose '保留无法迁移的快捷方式。' }
+    }
+}
+
 Initialize-CollectorRuntime $installDir
-$venv = Join-Path $installDir 'venv'
-$python = Join-Path $venv 'Scripts/python.exe'
 $collector = Join-Path $installDir 'collector.py'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'collector.py') -Destination $collector -Force
-$launcher = Join-Path $installDir 'updater.py'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'updater.py') -Destination $launcher -Force
 if (-not $bound) {
     $params = @('pair','--server',$Server,'--codex-home',$CodexHome,'--history-days',$HistoryDays)
@@ -144,22 +197,6 @@ New-ItemProperty -LiteralPath $appProtocol -Name 'URL Protocol' -Value '' -Prope
 $handler = New-Item -Path "$appProtocol\shell\open\command" -Force
 # The browser may request only the preconfigured dashboard. Deliberately omit %1.
 Set-Item -LiteralPath $handler.PSPath -Value ('"{0}" {1}' -f $pythonw,$openArgs)
-$desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
-if ($desktop -and (Test-Path -LiteralPath $desktop)) {
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $desktop 'Codex 额度看板.lnk'))
-    $shortcut.TargetPath = $pythonw
-    $shortcut.Arguments = $openArgs
-    $shortcut.WorkingDirectory = $installDir
-    $shortcut.Description = '使用当前已配对设备打开 Codex 额度看板'
-    $shortcut.Save()
-    $approveShortcut = $shell.CreateShortcut((Join-Path $desktop '确认看板登录.lnk'))
-    $approveShortcut.TargetPath = $pythonw
-    $approveShortcut.Arguments = ('-I "{0}" approve' -f $launcher)
-    $approveShortcut.WorkingDirectory = $installDir
-    $approveShortcut.Description = '确认刚刚从看板复制的浏览器登录请求'
-    $approveShortcut.Save()
-}
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument ('-I "{0}" sync' -f $launcher)
 $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(15) -RepetitionInterval (New-TimeSpan -Minutes 15)
 $logon = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
@@ -167,7 +204,14 @@ $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.Wind
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
 $taskName = 'CodexUsageSync-' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($repeat,$logon) -Settings $settings -Principal $principal -Force | Out-Null
-Write-Host '已设置每 15 分钟同步。正在上传首次用量……'
+try {
+    Backup-CollectorShortcuts ([Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)) $installDir
+} catch { Write-Verbose '已保留旧版快捷方式。' }
+Write-Host '已设置每 15 分钟同步。正在同步用量……'
 & $python -I $launcher sync
-if ($LASTEXITCODE) { throw "首次同步尚未成功，定时任务会重试。日志在 $installDir\sync.log" }
-Write-Host '首次同步完成。双击桌面上的「Codex 额度看板」即可查看。'
+if ($LASTEXITCODE) {
+    Write-Host '本次同步未完成。设备已绑定，15 分钟后会自动重试。'
+    Write-Host "日志在 $installDir\sync.log"
+    exit 1
+}
+Write-Host '同步完成。再次打开「安装同步」，选 2 打开看板，选 3 确认浏览器登录。'

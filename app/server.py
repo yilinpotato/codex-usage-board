@@ -15,7 +15,7 @@ from functools import wraps
 
 from flask import Flask, abort, g, jsonify, request, send_from_directory
 from werkzeug.exceptions import HTTPException
-from attribution import allocate
+from attribution import allocate, history_shares
 
 ROOT = Path(__file__).resolve().parent
 app = Flask(__name__, static_folder=str(ROOT / 'static'))
@@ -252,7 +252,10 @@ def index():
 
 @app.get('/downloads/<path:filename>')
 def download(filename):
-    return send_from_directory(ROOT / 'downloads', filename, as_attachment=True)
+    # Avoid re-opening an extracted v1 directory on Windows during upgrades.
+    names = {'codex-usage-client.zip':'codex-usage-windows-v4.zip',
+             'codex-usage-macos.zip':'codex-usage-macos-v4.zip'}
+    return send_from_directory(ROOT / 'downloads', filename, as_attachment=True,download_name=names.get(filename))
 
 @app.get('/api/me')
 def me():
@@ -589,7 +592,7 @@ def account_scope():
                 db().execute('INSERT INTO account_binding(slot,tag) VALUES (1,?)',(tag,))
                 pin = tag
             elif not hmac.compare_digest(pin,tag):
-                fail(409,'看板已经绑定到另一个共享账号')
+                fail(409,'看板已经绑定到另一个共享账号','scope_conflict')
         result = dict(account_tag=pin,can_initialize=pin is None and bool(device['admin']))
         if pin:
             anchors = db().execute("""SELECT DISTINCT minutes,reset FROM scoped_snapshots
@@ -609,7 +612,7 @@ def sync():
     if 'account_status' in data and status not in ('shared','other','signed_out','unavailable'):
         fail(400,'账号状态无效')
     if status == 'shared' and not account_tag:
-        fail(409,'共用账号尚未核实')
+        fail(409,'共用账号尚未核实','scope_missing')
     current = now()
     usage = []
     snapshots = []
@@ -619,10 +622,17 @@ def sync():
         if not isinstance(rows,list) or len(rows)>1500 or any(not isinstance(row,dict) for row in rows):
             fail(400,'上报批次无效')
         if rows and (type(data.get('scope_version')) is not int or data['scope_version']!=2 or not account_tag):
-            fail(409,'请更新同步客户端并确认共享账号')
+            # v1 lacks per-row scope. Report its version to the owner, without
+            # accepting any usage or advancing the successful sync timestamp.
+            if (not version and 'scope_version' not in data and
+                    request.headers.get('User-Agent')=='CodexUsageSync/1'):
+                with db():
+                    db().execute("""UPDATE devices SET collector_version=1 WHERE id=? AND revoked=0
+                                    AND collector_version IS NULL""",(dev['id'],))
+            fail(409,'请下载新版采集器并运行安装同步，原绑定会保留','client_outdated')
         for row in rows:
             if 'account_tag' not in row or not hmac.compare_digest(account_tag,account_digest(row['account_tag'])):
-                fail(409,'本批记录包含来源不明或其他账号的数据')
+                fail(409,'本批记录包含来源不明或其他账号的数据','row_conflict')
             ts = integer(row,'ts',1577836800,current+120)
             if key=='usage':
                 rid = string(row,'id',200)
@@ -664,14 +674,14 @@ def sync():
         if account_tag is not None:
             bound = pinned_account()
             if bound is None:
-                fail(409,'请先用管理员设备确认共享账号')
+                fail(409,'请先用管理员设备确认共享账号','scope_missing')
             if not hmac.compare_digest(account_tag,bound):
-                fail(409,'采集账号与看板的共享账号不一致')
+                fail(409,'采集账号与看板的共享账号不一致','scope_conflict')
         # Only previously committed live readings may authorize estimated replays.
         for minutes,reset in required_anchors:
             if db().execute("""SELECT 1 FROM scoped_snapshots WHERE account_tag=? AND source='live'
                             AND minutes=? AND reset=? LIMIT 1""",(account_tag,minutes,reset)).fetchone() is None:
-                fail(409,'缺少与估算记录匹配的共用账号额度快照')
+                fail(409,'缺少与估算记录匹配的共用账号额度快照','anchor_missing')
         if status is not None:
             db().execute('UPDATE devices SET account_status=?,account_checked_at=? WHERE id=?',
                          (status,current,dev['id']))
@@ -752,7 +762,7 @@ def distribution(minutes, current):
                   first_observed=first['ts'],source=latest['source'],attribution=attribution)
     return window, stats
 
-def recent_changes(minutes):
+def recent_changes(minutes, weights=None):
     if minutes is None:
         return []
     # Avoid building a window-function result for a multi-year history on every render.
@@ -771,7 +781,7 @@ def recent_changes(minutes):
         if prev is None or abs(row['reset']-prev['reset'])>120 or row['used']!=prev['used']:
             group.append(dict(ts=row['ts'],window_minutes=minutes,used=row['used'],reset=row['reset'],source=row['source']))
         prev=row
-    return list(reversed(group[-200:]))
+    return history_shares(db(),group,weights or {})
 
 def selected_cycle(results):
     """Prefer the weekly budget among fresh windows; never mask newer usable data."""
@@ -857,7 +867,8 @@ def dashboard():
     return jsonify(now=current,user=public_user(g.user),current_device_id=g.user['device_id'],
                    cycle=window,pending_reset=pending_reset,
                    windows={k:v[0] for k,v in results.items()},members=list(users.values()),
-                   history=recent_changes(latest_window['minutes'] if latest_window else None))
+                   history=recent_changes(latest_window['minutes'],latest_window['attribution']['weights'])
+                           if latest_window else [])
 
 def main():
     parser = argparse.ArgumentParser()

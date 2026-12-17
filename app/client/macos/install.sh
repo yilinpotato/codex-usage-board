@@ -5,6 +5,19 @@ umask 077
 [[ "$(id -u)" != 0 ]] || { echo '请用自己的 Mac 账户运行，无需 sudo。' >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$HOME/Library/Application Support/CodexUsageSync"
+if [[ $# == 0 && -t 0 && -f "$HOME/.local/share/CodexUsageSync/device.json" && -f "$root/updater.py" && -f "$root/run.sh" ]]; then
+    printf '%s\n' '这台电脑已绑定。' '1  更新并同步（回车）' '2  打开看板' '3  确认浏览器登录' '4  显示登录码' '5  停止同步' '6  卸载同步'
+    read -r -p '请选择：' choice
+    case "$choice" in
+        ''|1) ;;
+        2) exec /bin/bash "$root/run.sh" open ;;
+        3) exec /bin/bash "$root/run.sh" approve ;;
+        4) exec /bin/bash "$root/run.sh" login-code ;;
+        5) exec /bin/bash "$root/run.sh" stop ;;
+        6) exec /bin/bash "$root/run.sh" uninstall ;;
+        *) echo '已取消。'; exit 0 ;;
+    esac
+fi
 mkdir -p "$root"
 
 probe() {

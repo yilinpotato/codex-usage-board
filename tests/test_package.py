@@ -1,8 +1,11 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shlex
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import sys
 import unittest
@@ -30,30 +33,71 @@ class ClientPackagesTest(unittest.TestCase):
                 data=(release/name).read_bytes()
                 self.assertEqual(facts,{"size":len(data),"sha256":hashlib.sha256(data).hexdigest()})
             with ZipFile(windows) as archive:
-                self.assertIn("安装同步.cmd", archive.namelist())
-                for member in archive.namelist():
-                    if member.endswith((".cmd", ".ps1")):
-                        self.assertNotIn(b"\n", archive.read(member).replace(b"\r\n", b""))
+                self.assertEqual(archive.namelist(),["安装同步.cmd"])
+                script=archive.read("安装同步.cmd")
+                self.assertNotIn(b"\n",script.replace(b"\r\n",b""))
+                payload=json.loads(script.split(b"\r\n:CUB_FILES\r\n",1)[1])
                 for name in manifest["files"]:
-                    self.assertEqual(archive.read(name),(release/name).read_bytes())
-                self.assertEqual(archive.read("server-url.txt").decode().strip(), site)
-                self.assertFalse(any(name.endswith(".command") for name in archive.namelist()))
+                    self.assertEqual(payload[name].encode(),(release/name).read_bytes())
+                self.assertEqual(payload["server-url.txt"].strip(), site)
+                self.assertTrue(payload["install.ps1"].startswith("\ufeff"))
+                self.assertNotIn(".Save()",payload["install.ps1"])
+                self.assertIn("previous-shortcuts",payload["install.ps1"])
             with ZipFile(mac) as archive:
-                prefix = "Codex-Usage-macOS/"
+                self.assertEqual(archive.namelist(),["安装同步.command"])
                 self.assertIsNone(archive.testzip())
-                self.assertEqual(archive.read(prefix + "server-url.txt").decode().strip(), site)
+                entry = archive.getinfo("安装同步.command")
+                self.assertEqual(entry.create_system, 3)
+                self.assertEqual((entry.external_attr >> 16) & 0o777, 0o755)
+                script = archive.read(entry)
+                self.assertTrue(script.startswith(b"#!/bin/bash\n"))
+                self.assertNotIn(b"\r", script)
+                tokens=shlex.split(script.decode())
+                files={tokens[i+4].split('/')[-1]:tokens[i+2]
+                       for i,token in enumerate(tokens) if token=='printf'}
+                self.assertEqual(files["server-url.txt"].strip(),site)
                 for name in manifest["files"]:
-                    self.assertEqual(archive.read(prefix+name),(release/name).read_bytes())
-                for helper in ("mac_setup.py", "install.sh", "run.sh", "使用说明.md"):
-                    self.assertIn(prefix + helper, archive.namelist())
-                for action in ("安装同步", "启动看板", "确认看板登录", "显示登录码", "停止同步", "卸载同步"):
-                    entry = archive.getinfo(prefix + action + ".command")
-                    self.assertEqual(entry.create_system, 3)
-                    self.assertEqual((entry.external_attr >> 16) & 0o777, 0o755)
-                    script = archive.read(entry)
-                    self.assertTrue(script.startswith(b"#!"))
-                    self.assertNotIn(b"\r", script)
-                self.assertFalse(any(name.endswith((".cmd", ".ps1")) for name in archive.namelist()))
+                    self.assertEqual(files[name].encode(),(release/name).read_bytes())
+                for helper in ("mac_setup.py", "install.sh", "run.sh"):
+                    self.assertIn(helper,files)
+                self.assertNotIn("write(SHORTCUTS",files["mac_setup.py"])
+
+    def test_single_launcher_extracts_exact_files_then_cleans_up(self):
+        # Substitute harmless probes for the OS installers. Never pair a real
+        # device, create shortcuts or register a background task from a test.
+        with TemporaryDirectory(prefix="board check ") as tmp:
+            root=Path(tmp)
+            client=root/"client"
+            shutil.copytree(ROOT/"app/client",client,ignore=shutil.ignore_patterns("__pycache__"))
+            (client/"install.ps1").write_text("""
+param([switch]$ShowMenu)
+if (-not $ShowMenu) {exit 4}
+foreach ($name in @('collector.py','updater.py','server-url.txt')) {
+    [IO.File]::Copy((Join-Path $PSScriptRoot $name),(Join-Path $env:FIXTURE_OUTPUT $name))
+}
+exit 0
+""",encoding="utf-8-sig")
+            (client/"macos/install.sh").write_text("""#!/bin/bash
+set -eu
+for file in collector.py updater.py server-url.txt; do
+    cp "$(dirname "$0")/$file" "$FIXTURE_OUTPUT/$file"
+done
+""",encoding="utf-8")
+            site="https://board.example.com/it's-a-$test/"
+            windows,mac=package_all(client,root/"downloads",site)
+            folder=root/"运行 & check!"
+            folder.mkdir()
+            with ZipFile(windows if os.name=='nt' else mac) as archive:
+                launcher=Path(archive.extract(archive.namelist()[0],folder))
+            env=dict(os.environ,TMPDIR=tmp,TEMP=tmp,TMP=tmp,FIXTURE_OUTPUT=tmp)
+            command=(["cmd.exe","/d","/v:off","/c",launcher.name] if os.name=='nt'
+                     else ["/bin/bash",launcher.name])
+            result=subprocess.run(command,cwd=folder,env=env,input=b"\n",capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+            for name in ("collector.py","updater.py"):
+                self.assertEqual((root/name).read_bytes(),(client/name).read_bytes().replace(b"\r\n",b"\n"))
+            self.assertEqual((root/"server-url.txt").read_text().strip(),site)
+            self.assertEqual(list(root.glob("CodexUsage*")),[])
 
     def test_republish_never_replaces_files_under_an_existing_version(self):
         with TemporaryDirectory() as tmp:
