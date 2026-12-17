@@ -355,15 +355,21 @@ function historySlots(points) {
   return rows;
 }
 
-function historyGap(gap,tick) {
+// One extra 7px for each doubling of the interval, starting at a half hour.
+function gapExtra(gap) {
+  return 7*Math.log2(gap.count);
+}
+
+function historyGap(gap,previous,tick) {
   if(!gap)return '';
-  const duration=gap.count/2+' 小时';
-  const label=gap.missing?'无记录':'未变';
-  const title=dt(gap.start)+' – '+dt(gap.end)+' · '+label+' '+duration;
-  if(gap.missing && gap.count<=2)
-    return Array.from({length:gap.count},(_,i)=>
-      '<span class="history-hole" title="'+title+'">—'+tick(gap.start+i*1800)+'</span>').join('');
-  return '<span class="history-gap" title="'+title+'"><span>'+label+'<br>'+duration+'</span></span>';
+  const period=dt(gap.start)+' – '+dt(gap.end);
+  const detail=(gap.missing?'无记录':'额度未变')+' · '+gap.count/2+' 小时';
+  const balance=(gap.missing?'上次剩余 ':'剩余 ')+percent(previous.remaining);
+  const label=period+'，'+detail+'，'+balance;
+  return '<button type="button" class="history-gap" aria-label="'+esc(label)+'" '+
+    'style="--level:'+previous.remaining+'%;flex-basis:'+gapExtra(gap)+'px">'+
+    '<span class="history-fill" aria-hidden="true"></span>'+
+    (gap.count===1?tick(gap.start):'')+'</button>';
 }
 
 function drawHistory(chart,restore={}) {
@@ -377,8 +383,9 @@ function drawHistory(chart,restore={}) {
   });
   const recent=restore.range==='latest';
   const rows=historySlots(recent?all.slice(latest):all);
-  const gapWidth=rows.reduce((n,h)=>n+(h.gap && (!h.gap.missing || h.gap.count>2)?64:0),0);
-  const slots=rows.reduce((n,h)=>n+1+(h.gap?.missing && h.gap.count<=2?h.gap.count:0),0);
+  const gaps=rows.filter(h=>h.gap);
+  const gapWidth=gaps.reduce((width,h)=>width+gapExtra(h.gap),0);
+  const slots=rows.length+gaps.length;
   const end=rows.length-1;
   // Every four half-hour slots, restarting only at an explicitly marked break.
   let tickStart=rows[0].slot,lastDate='';
@@ -409,11 +416,11 @@ function drawHistory(chart,restore={}) {
     const mark=h.rollover && i>0;
     const showLabel=mark && i-lastMark>=3;
     if(showLabel)lastMark=i;
-    if(h.gap && (!h.gap.missing || h.gap.count>2)){
+    if(h.gap && h.gap.count>1){
       tickStart=h.slot;
       lastDate='';
     }
-    return historyGap(h.gap,tick)+'<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
+    return historyGap(h.gap,rows[i-1],tick)+'<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
       (mark?'<span aria-hidden="true" class="history-reset">'+(showLabel?'<b>重置</b>':'')+'</span>':'')+
       '<span class="history-fill" aria-hidden="true"></span>'+
       '<span class="history-value" aria-hidden="true">'+percent(h.remaining)+'</span>'+
@@ -455,7 +462,13 @@ function drawHistory(chart,restore={}) {
       tip.style.visibility=tag.style.visibility;
     }else tip.style.visibility='';
   }
+  let gapTarget=null;
   function show(i,reveal=false){
+    if(gapTarget){
+      gapTarget.classList.remove('inspecting');
+      gapTarget=null;
+      active=-1;
+    }
     if(i===active && reveal===!tip.hidden)return;
     if(active>=0){
       bars[active].classList.remove('active');
@@ -497,7 +510,17 @@ function drawHistory(chart,restore={}) {
       bars[Math.max(0,Math.min(end,next))].focus();
     };
   });
-  scroll.onpointerover=e=>{if(e.target.closest('.history-gap,.history-hole'))show(selected);};
+  for(const gap of graph.querySelectorAll('.history-gap')){
+    const inspect=()=>{
+      show(selected);
+      bars[selected].classList.remove('active');
+      gapTarget=gap;
+      gap.classList.add('inspecting');
+      readout.textContent=gap.getAttribute('aria-label');
+    };
+    gap.onpointerenter=e=>{if(e.pointerType==='mouse')inspect();};
+    gap.onfocus=gap.onclick=inspect;
+  }
   scroll.onpointerleave=e=>{
     if(e.pointerType==='mouse' && !tip.contains(e.relatedTarget))show(selected);
   };
