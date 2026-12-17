@@ -165,7 +165,7 @@ async function pollBrowserLogin(flow) {
 }
 async function refresh() {
   const generation=state.sessionId, id=++state.requestId;
-  const data=await api('dashboard?interval=30');
+  const data=await api('dashboard?interval=15');
   if(generation!==state.sessionId || id!==state.requestId) return;
   state.data=data;state.user=data.user;state.loadedAt=Date.now();render();
 }
@@ -291,7 +291,7 @@ function historyView() {
   if(!state.data.history.length)return '<p class="empty">暂无额度记录。</p>';
   return '<figure class="history-chart" aria-labelledby="history-title">'+
     '<figcaption class="between wrap"><div class="row wrap"><h2 id="history-title">剩余额度</h2>'+
-    '<span class="sub">每 30 分钟一柱 · 北京时间</span></div>'+
+    '<span class="sub">每小时一柱 · 北京时间</span></div>'+
     '<div class="history-range" role="group" aria-label="记录范围">'+
     '<button type="button" data-range="all">全部记录</button><button type="button" data-range="latest">最近一轮</button></div></figcaption>'+
     '<div class="history-graph"></div><div class="history-readout"></div>'+
@@ -300,8 +300,8 @@ function historyView() {
 
 function historyPie(h) {
   const shares=(h.shares||[]).filter(m=>num(m.share) && m.share>0 && m.share<=1);
-  const start=dt(h.share_start),end=dt(h.share_end===h.ts+1?h.ts:h.share_end||h.ts);
-  const period=h.share_start?start+' – '+(start.slice(0,5)===end.slice(0,5)?end.slice(6):end):end;
+  const start=dt(h.share_start),end=dt(h.share_end);
+  const period=start+' – '+(start.slice(0,5)===end.slice(0,5)?end.slice(6):end)+(h.ongoing?' · 进行中':'');
   if(h.idle)return '<strong>本段消耗 0%</strong><div class="history-period">'+period+'</div>';
   const header='<strong>本段消耗占比 · 估算</strong><div class="history-period">'+period+'</div>';
   if(!shares.length)return header+'<p class="sub">这段时间没有可归属用量</p>';
@@ -333,90 +333,74 @@ function historyDelta(h,prev) {
   return change===0?'与上次持平':(change>0?'+':'−')+Math.abs(change).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 个百分点';
 }
 
-// Fill unsampled half hours for display only. Keep measured snapshots intact.
-function historyTimeline(samples,now){
-  const points=[];
-  function fill(start,end,used,reset){
-    for(let slot=start;slot<end;slot+=1800){
-      points.push({slot,ts:slot,used,reset,idle:true,share_start:slot,share_end:Math.min(slot+1800,now)});
-      // Long runs are folded below. Avoid expanding months of offline time.
-      if(end-slot>5400)slot=end-3600;
-    }
+function historyInterval(samples,now,width){
+  const last=samples.at(-1);
+  const end=Math.max(last.ts,Math.min(now,last.reset-1));
+  for(const step of [900,1800]){
+    const count=Math.floor(end/step)-Math.floor(samples[0].ts/step)+1;
+    if(count*26<=width)return step;
   }
-  for(const sample of samples){
-    const prev=points.at(-1);
-    if(prev && sample.slot>prev.slot+1800){
-      const start=prev.slot+1800;
-      const changed=Math.abs(sample.reset-prev.reset)>120;
-      const boundary=changed?Math.min(sample.slot,Math.max(start,Math.floor(prev.reset/1800)*1800)):sample.slot;
-      fill(start,boundary,prev.used,prev.reset);
-      fill(boundary,sample.slot,0,sample.reset);
-    }
-    points.push(sample);
-  }
-  const last=points.at(-1);
-  const until=Math.min(Math.floor(now/1800)*1800,Math.floor((last.reset-1)/1800)*1800);
-  fill(last.slot+1800,until+1800,last.used,last.reset);
-  return points;
+  return 3600;
 }
 
-function historySlots(points) {
-  const rows=[];
-  for(let i=0;i<points.length;){
-    const first=points[i];
-    rows.push(first);
-    let j=i;
-    while(j+1<points.length){
-      const next=points[j+1];
-      if(next.rollover || next.varied || next.used!==first.used)break;
-      j++;
+function historyTimeline(samples,now,step){
+  const floor=t=>Math.floor(t/step)*step;
+  const groups=new Map();
+  for(const sample of samples){
+    const slot=floor(sample.ts);
+    let group=groups.get(slot);
+    if(!group || Math.abs(sample.reset-group.last.reset)>120){
+      group={last:sample,members:new Map(),total:0};
+      groups.set(slot,group);
     }
-    const last=points[j],count=(last.slot-first.slot)/1800;
-    if(count>2){
-      last.gap={count,start:first.slot,end:last.slot};
-      rows.push(last);
-    }else rows.push(...points.slice(i+1,j+1));
-    i=j+1;
+    group.last=sample;
+    // Recombine weighted consumption, not the percentages of unequal intervals.
+    for(const m of sample.shares||[]){
+      const weight=m.share*sample.weight_total;
+      const member=group.members.get(m.id)||{id:m.id,name:m.name,share:0};
+      member.share+=weight;
+      group.total+=weight;
+      group.members.set(m.id,member);
+    }
   }
+  const rows=[];
+  function add(slot,used,reset,group){
+    const rollover=rows.length>0 && Math.abs(reset-rows.at(-1).reset)>120;
+    const shares=group?.total?Array.from(group.members.values(),m=>({...m,share:m.share/group.total}))
+      .sort((a,b)=>b.share-a.share):[];
+    const start=rollover && rows.at(-1).reset<slot+step?Math.max(slot,rows.at(-1).reset):slot;
+    rows.push({slot,ts:group?.last.ts??start,reset,used,remaining:100-used,rollover,shares,
+      idle:!group,share_start:start,share_end:slot+step,ongoing:slot+step>now});
+  }
+  for(const [slot,group] of groups){
+    const prev=rows.at(-1),h=group.last;
+    if(prev){
+      for(let t=prev.slot+step;t<slot;t+=step){
+        const renewed=Math.abs(h.reset-prev.reset)>120 && t+step>prev.reset;
+        add(t,renewed?0:prev.used,renewed?h.reset:prev.reset);
+      }
+    }
+    add(slot,h.used,h.reset,group);
+  }
+  const last=rows.at(-1);
+  for(let t=last.slot+step;t<=now && t<last.reset;t+=step)add(t,last.used,last.reset);
   return rows;
 }
 
-// One extra 7px for each doubling of the interval, starting at a half hour.
-function gapExtra(gap) {
-  return 7*Math.log2(gap.count);
-}
-
-function historyGap(gap,previous) {
-  if(!gap)return '';
-  const period=dt(gap.start)+' – '+dt(gap.end);
-  const detail='消耗 0% · '+gap.count/2+' 小时';
-  const balance='剩余 '+percent(previous.remaining);
-  const label=period+'，'+detail+'，'+balance;
-  return '<button type="button" class="history-gap" aria-label="'+esc(label)+'" '+
-    'style="--level:'+previous.remaining+'%;flex-basis:'+gapExtra(gap)+'px">'+
-    '<span class="history-fill" aria-hidden="true"></span>'+
-    '</button>';
-}
-
 function drawHistory(chart,restore={}) {
-  const points=historyTimeline(state.data.history.slice().reverse(),state.data.now);
+  const all=state.data.history.slice().reverse();
   let latest=0;
-  const all=points.map((h,i)=>{
-    // Match the server's two-minute tolerance for reset timestamp corrections.
-    const rollover=i>0 && Math.abs(h.reset-points[i-1].reset)>120;
-    if(rollover)latest=i;
-    return {...h,remaining:100-h.used,rollover};
-  });
+  for(let i=1;i<all.length;i++)if(Math.abs(all[i].reset-all[i-1].reset)>120)latest=i;
   const recent=restore.range==='latest';
-  const rows=historySlots(recent?all.slice(latest):all);
-  const gaps=rows.filter(h=>h.gap);
-  const gapWidth=gaps.reduce((width,h)=>width+gapExtra(h.gap),0);
-  const slots=rows.length+gaps.length;
+  const samples=recent?all.slice(latest):all;
+  const choose=()=>historyInterval(samples,state.data.now,chart.clientWidth-46);
+  const step=choose();
+  chart.querySelector('figcaption .sub').textContent=(step===3600?'每小时':'每 '+step/60+' 分钟')+'一柱 · 北京时间';
+  const rows=historyTimeline(samples,state.data.now,step);
   const end=rows.length-1;
-  // Every four half-hour slots, restarting only at an explicitly marked break.
-  let tickStart=rows[0].slot,lastDate='';
+  let lastDate='';
   function tick(slot){
-    if((slot-tickStart)%7200)return '';
+    if((slot-rows[0].slot)%(step*4))return '';
     const [date,time]=dt(slot).split(' ');
     const text=time+(date===lastDate?'':'<br>'+date);
     lastDate=date;
@@ -438,15 +422,10 @@ function drawHistory(chart,restore={}) {
   const columns=rows.map((h,i)=>{
     const delta=historyDelta(h,rows[i-1]);
     const label=dt(h.ts)+'，剩余 '+percent(h.remaining)+'，已用 '+percent(h.used)+'，'+delta+'，预计重置 '+dt(h.reset);
-    const past=h.ts<all[latest].ts;
     const mark=h.rollover && i>0;
     const showLabel=mark && i-lastMark>=3;
     if(showLabel)lastMark=i;
-    if(h.gap){
-      tickStart=h.slot;
-      lastDate='';
-    }
-    return historyGap(h.gap,rows[i-1])+'<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
+    return '<button type="button" class="history-bar" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
       (mark?'<span aria-hidden="true" class="history-reset">'+(showLabel?'<b>重置</b>':'')+'</span>':'')+
       '<span class="history-fill" aria-hidden="true"></span>'+
       '<span class="history-value" aria-hidden="true">'+percent(h.remaining)+'</span>'+
@@ -459,7 +438,7 @@ function drawHistory(chart,restore={}) {
   const scroll=graph.querySelector('.history-scroll');
   const plot=scroll.querySelector('.history-plot');
   const bars=Array.from(graph.querySelectorAll('.history-bar'));
-  let selected=rows.findIndex(h=>h.ts===restore.selected),active=-1;
+  let selected=rows.findIndex(h=>restore.selected>=h.slot && restore.selected<h.slot+step),active=-1;
   if(selected<0)selected=end;
   // Keep ticks whole when the graph scrolls. Pin the value inside the viewport
   // only while its column is visible, so it never points at a different bar.
@@ -488,13 +467,7 @@ function drawHistory(chart,restore={}) {
       tip.style.visibility=tag.style.visibility;
     }else tip.style.visibility='';
   }
-  let gapTarget=null;
   function show(i,reveal=false){
-    if(gapTarget){
-      gapTarget.classList.remove('inspecting');
-      gapTarget=null;
-      active=-1;
-    }
     if(i===active && reveal===!tip.hidden)return;
     if(active>=0){
       bars[active].classList.remove('active');
@@ -536,17 +509,6 @@ function drawHistory(chart,restore={}) {
       bars[Math.max(0,Math.min(end,next))].focus();
     };
   });
-  for(const gap of graph.querySelectorAll('.history-gap')){
-    const inspect=()=>{
-      show(selected);
-      bars[selected].classList.remove('active');
-      gapTarget=gap;
-      gap.classList.add('inspecting');
-      readout.textContent=gap.getAttribute('aria-label');
-    };
-    gap.onpointerenter=e=>{if(e.pointerType==='mouse')inspect();};
-    gap.onfocus=gap.onclick=inspect;
-  }
   scroll.onpointerleave=e=>{
     if(e.pointerType==='mouse' && !tip.contains(e.relatedTarget))show(selected);
   };
@@ -556,7 +518,7 @@ function drawHistory(chart,restore={}) {
   let followLatest=restore.left==null;
   function fit(){
     const minWidth=parseFloat(getComputedStyle(plot).getPropertyValue('--column-width'));
-    plot.style.width=Math.max(scroll.clientWidth,slots*minWidth+gapWidth)+'px';
+    plot.style.width=Math.max(scroll.clientWidth,rows.length*minWidth)+'px';
     if(followLatest)scroll.scrollLeft=scroll.scrollWidth;
   }
   fit();
@@ -568,6 +530,11 @@ function drawHistory(chart,restore={}) {
   };
   new ResizeObserver((entries,observer)=>{
     if(!scroll.isConnected)return observer.disconnect();
+    if(choose()!==step){
+      observer.disconnect();
+      drawHistory(chart,{...historyPosition(),range:recent?'latest':'all'});
+      return;
+    }
     fit();
     placeLabels();
   }).observe(scroll);

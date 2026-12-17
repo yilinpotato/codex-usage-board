@@ -86,13 +86,13 @@ a {color:var(--blue);text-underline-offset:3px}
 .history-lines i {height:1px;background:var(--soft)}
 .history-lines i:last-child {background:var(--ink)}
 .history-bars {display:flex;height:var(--height);align-items:stretch}
-.history-bar,.history-gap {border:0;margin:0;padding:0;position:relative;flex:1 1 0;min-width:0;display:flex;justify-content:center;align-items:flex-end;background:none;color:var(--ink);font-size:12px}
-.history-gap .history-fill {min-height:2px}
-.history-gap:focus-visible,.history-bar:focus-visible {outline:2px solid var(--ink);outline-offset:-2px}
+.history-bar {border:0;margin:0;padding:0;position:relative;flex:1 1 0;min-width:0;display:flex;justify-content:center;align-items:flex-end;background:none;color:var(--ink);font-size:12px}
+.history-bar:focus-visible {outline:2px solid var(--ink);outline-offset:-2px}
 .history-fill {height:var(--level);width:calc(100% - 9px);background:var(--blue)}
 .history-value,.history-tick {position:absolute;white-space:nowrap;pointer-events:none}
 .history-tick {top:calc(100% + 9px);line-height:1.4;color:var(--muted)}
 .history-value {display:none;bottom:calc(var(--level) + 5px);left:50%;background:var(--yellow);padding:1px 6px;font-weight:bold;z-index:2;font-size:13px}
+.history-bar:hover .history-fill {background:#000}
 .history-bar.active .history-value {display:block}
 .history-bar:first-child:not(:only-child) .history-tick {left:0}
 .history-bar:last-child:not(:only-child) .history-tick {right:0}

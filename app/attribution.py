@@ -140,6 +140,8 @@ def history_shares(db, points, weights):
             event = next(stream,None)
         total = sum(m['share'] for m in members.values())
         if total:
+            if 'slot' in point:
+                point['weight_total'] = total
             for member in members.values():
                 member['share'] /= total
             point['shares'] = sorted(members.values(),key=lambda m:(-m['share'],m['id']))

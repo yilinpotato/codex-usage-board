@@ -91,6 +91,9 @@ class UsageServiceTest(unittest.TestCase):
         self.assertEqual([p['used'] for p in points],[12,12,16])
         self.assertEqual([p['shares'][0]['tokens'] for p in points],[10,12,14])
         self.assertTrue(points[0]['varied'])
+        fine=self.admin.get('/api/dashboard?interval=15').json['history'][::-1]
+        self.assertEqual([p['slot']-start for p in fine],[0,1800,5400])
+        self.assertEqual([p['weight_total'] for p in fine],[4,12,14])
 
     def test_history_members_weighted_within_each_change_across_devices(self):
         a=self.admin_device
