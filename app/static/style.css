@@ -69,6 +69,44 @@ a {color:var(--blue);text-underline-offset:3px}
 .track span {display:block;width:var(--fill);height:100%;background:var(--ink)}
 .track.unknown {background:var(--soft)}
 .sectionhead {margin:24px 0 15px}
+.history-chart {margin:0;font-variant-numeric:tabular-nums}
+.history-chart figcaption {border-bottom:2px solid var(--ink);padding-bottom:13px;gap:10px}
+.history-chart h2 {font-size:20px;letter-spacing:-.035em}
+.history-chart figcaption .row {align-items:baseline;gap:6px 14px}
+.history-range {border:1px solid var(--ink)}
+.history-range button {border:0;background:none;color:var(--ink);padding:6px 12px;font-size:13px;font-weight:bold}
+.history-range button:hover {background:var(--yellow)}
+.history-range button[aria-pressed=true] {background:var(--ink);color:var(--paper)}
+.history-graph {--top:56px;--height:clamp(230px,34vh,330px);display:grid;grid-template-columns:46px minmax(0,1fr)}
+.history-axis,.history-lines {display:flex;flex-direction:column;justify-content:space-between;height:var(--height)}
+.history-axis {margin-top:var(--top);line-height:0;text-align:right;padding-right:10px;font-size:12px;color:var(--muted)}
+.history-scroll {overflow-x:auto;scrollbar-width:thin;scrollbar-color:#99958a transparent;overscroll-behavior-x:contain}
+.history-plot {--column-width:22px;position:relative;overflow:clip;padding:var(--top) 0 42px}
+.history-lines {position:absolute;top:var(--top);left:0;right:0;pointer-events:none}
+.history-lines i {height:1px;background:var(--soft)}
+.history-lines i:last-child {background:var(--ink)}
+.history-bars {display:flex;height:var(--height);align-items:stretch}
+.history-bar {border:0;margin:0;padding:0;position:relative;flex:1 1 0;min-width:0;display:flex;justify-content:center;align-items:flex-end;background:none;color:var(--ink);font-size:12px}
+.history-bar:focus-visible {outline:2px solid var(--ink);outline-offset:-2px}
+.history-fill {height:var(--level);min-height:2px;width:72%;max-width:50px;background:var(--blue)}
+.history-bar.past .history-fill {background:#8797bf}
+.history-bar.active .history-fill {background:var(--ink)}
+.history-value,.history-tick {position:absolute;white-space:nowrap;pointer-events:none}
+.history-tick {top:calc(100% + 9px);color:var(--muted)}
+.history-value {display:none;bottom:calc(var(--level) + 5px);left:50%;background:var(--yellow);padding:1px 6px;font-weight:bold;z-index:2;font-size:13px}
+.history-bar.active .history-value {display:block}
+.history-bar:first-child:not(:only-child) .history-tick {left:0}
+.history-bar:last-child:not(:only-child) .history-tick {right:0}
+.history-reset {position:absolute;left:0;top:-15px;bottom:0;border-left:1px dashed var(--ink);pointer-events:none}
+.history-reset b {position:absolute;left:0;bottom:100%;transform:translateX(-50%);padding:0 3px;font-size:11px;white-space:nowrap}
+.history-readout {border-top:1px solid var(--soft);display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 24px;padding:14px 0 18px;font-size:14px;line-height:1.6}
+.history-readout strong {font-size:18px;letter-spacing:-.03em}
+.history-readout .sub {margin-left:auto}
+.history-delta {color:var(--blue);font-weight:bold}
+.history-table {border-top:1px solid var(--ink)}
+.history-table summary {font-size:14px;font-weight:bold;padding:14px 0}
+.history-table summary:hover {color:var(--blue)}
+.history-table small {font-size:11px;background:var(--yellow);padding:2px 4px;margin-left:4px}
 .tablewrap {overflow:auto;max-width:100%}
 .data {width:100%;border-collapse:collapse;border-top:2px solid var(--ink);font-size:14px;text-align:left}
 .data th,.data td {padding:13px 12px;border-bottom:1px solid var(--soft);white-space:nowrap}
@@ -185,6 +223,18 @@ dialog .sub {margin:14px 0}
   .stat-note {font-size:12px}
   .sectionhead {margin:16px 0 10px}
   .sectionhead .sub {font-size:11px}
+  .history-graph {--top:48px;--height:230px;grid-template-columns:36px minmax(0,1fr)}
+  .history-chart figcaption {gap:6px}
+  .history-chart figcaption .row {display:block}
+  .history-chart h2 {font-size:17px}
+  .history-chart figcaption .sub {font-size:11px}
+  .history-range button {font-size:12px;padding:6px 8px}
+  .history-plot {--column-width:28px}
+  .history-axis {padding-right:7px;font-size:11px}
+  .history-readout {display:grid;grid-template-columns:auto auto 1fr;gap:4px 12px;padding:12px 0;font-size:12px}
+  .history-readout strong {font-size:15px}
+  .history-readout .sub {font-size:12px;grid-column:2 / -1}
+  .history-delta {grid-column:1}
   .data th,.data td {padding:10px 5px;font-size:12px}
   .data th {font-size:11px}
   .share-button {grid-template-columns:minmax(65px,24%) 1fr 54px;gap:7px;font-size:13px}

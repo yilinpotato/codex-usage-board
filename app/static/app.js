@@ -22,7 +22,8 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const num = n => Number.isFinite(n);
 const percent = n => num(n) ? n.toLocaleString('zh-CN', {maximumFractionDigits:2})+'%' : '—';
 const count = n => num(n) ? n.toLocaleString('zh-CN') : '—';
-const dt = n => num(n) && n>0 ? new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(n*1000)) : '—';
+const dateFormat = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+const dt = n => num(n) && n>0 ? dateFormat.format(new Date(n*1000)) : '—';
 const names = {overview:'额度总览',history:'额度记录',devices:'设备接入'};
 const player = () => state.data.members.find(m=>m.id === state.user.id);
 const dismissedNotices = new Map();
@@ -299,11 +300,169 @@ document.addEventListener('keydown',e=>{
   }
 });
 function historyView() {
-  const history=state.data.history;
-  if(!history.length)return '<p class="empty">暂无额度记录。</p>';
-  return '<div class="tablewrap"><table class="data"><thead><tr><th>观测时间（北京时间）</th><th>本轮占用</th><th>剩余</th><th>预计重置</th><th>来源</th></tr></thead><tbody>'+
-    history.map(h=>'<tr><td>'+dt(h.ts)+'</td><td>'+percent(h.used)+'</td><td>'+percent(num(h.used)?100-h.used:null)+'</td><td>'+dt(h.reset)+'</td><td>'+sourceLabel(h.source)+'</td></tr>').join('')+
-    '</tbody></table></div>';
+  if(!state.data.history.length)return '<p class="empty">暂无额度记录。</p>';
+  return '<figure class="history-chart" aria-labelledby="history-title">'+
+    '<figcaption class="between wrap"><div class="row wrap"><h2 id="history-title">已用额度</h2>'+
+    '<span class="sub">每次变化一柱 · 北京时间</span></div>'+
+    '<div class="history-range" role="group" aria-label="记录范围">'+
+    '<button type="button" data-range="all">全部记录</button><button type="button" data-range="latest">最近一轮</button></div></figcaption>'+
+    '<div class="history-graph"></div><div class="history-readout"></div></figure>'+
+    '<details class="history-table"><summary>查看明细</summary><div class="tablewrap">'+
+    '<table class="data"><thead><tr><th>观测时间（北京时间）</th><th>本轮占用</th><th>剩余</th><th>预计重置</th><th>来源</th></tr></thead><tbody></tbody></table></div></details>';
+}
+
+function historyDelta(h,prev) {
+  if(h.rollover)return '新一轮';
+  if(!prev)return '最早记录';
+  const change=h.used-prev.used;
+  return change===0?'与上次持平':(change>0?'+':'−')+Math.abs(change).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 个百分点';
+}
+
+function historyTicks(rows) {
+  // The API sends changes, not uniformly spaced samples. Label the first
+  // change each day and fill long gaps with times without crowding the axis.
+  const stamps=rows.map(h=>dt(h.ts).split(' '));
+  const ticks=new Map(),last=rows.length-1;
+  const sameDay=stamps[0][0]===stamps[last][0];
+  const add=(i,label)=>{
+    if([...ticks.keys()].every(j=>Math.abs(j-i)>=3))ticks.set(i,label);
+  };
+  add(0,stamps[0][sameDay?1:0]);
+  const lastDay=stamps.findIndex(([d])=>d===stamps[last][0]);
+  if(last>0)add(last,stamps[last][sameDay||last-lastDay>=3?1:0]);
+  stamps.forEach(([date],i)=>{
+    if(i && date!==stamps[i-1][0])add(i,date);
+  });
+  for(let i=4;i<last;i+=4)add(i,stamps[i][1]);
+  return ticks;
+}
+
+function drawHistory(chart,restore={}) {
+  const points=state.data.history.slice().reverse();
+  let latest=0;
+  const all=points.map((h,i)=>{
+    // Match the server's two-minute tolerance for reset timestamp corrections.
+    const rollover=i>0 && Math.abs(h.reset-points[i-1].reset)>120;
+    if(rollover)latest=i;
+    return {...h,rollover};
+  });
+  const recent=restore.range==='latest';
+  const rows=recent?all.slice(latest):all;
+  const end=rows.length-1,ticks=historyTicks(rows);
+  const peak=Math.max(...rows.map(h=>h.used));
+  const step=[1,2,5,10,15,20].find(n=>peak<=5*n) || 20;
+  const graph=chart.querySelector('.history-graph');
+  const readout=chart.querySelector('.history-readout');
+  const table=root.querySelector('.history-table');
+  const range=chart.querySelector('.history-range');
+  range.hidden=!latest;
+  for(const btn of range.children){
+    btn.setAttribute('aria-pressed',String(btn.dataset.range===(recent?'latest':'all')));
+    btn.onclick=()=>drawHistory(chart,{range:btn.dataset.range});
+  }
+  const levels=[5,4,3,2,1,0];
+  let lastMark=-3;
+  const columns=rows.map((h,i)=>{
+    const delta=historyDelta(h,rows[i-1]);
+    const label=dt(h.ts)+'，已用 '+percent(h.used)+'，剩余 '+percent(100-h.used)+'，'+delta+'，预计重置 '+dt(h.reset);
+    const past=!recent && i<latest;
+    const mark=h.rollover && i>0;
+    const showLabel=mark && i-lastMark>=3;
+    if(showLabel)lastMark=i;
+    return '<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.used*20/step+'%">'+
+      (mark?'<span aria-hidden="true" class="history-reset">'+(showLabel?'<b>重置</b>':'')+'</span>':'')+
+      '<span class="history-fill" aria-hidden="true"></span>'+
+      '<span class="history-value" aria-hidden="true">'+percent(h.used)+'</span>'+
+      (ticks.has(i)?'<span class="history-tick" aria-hidden="true">'+esc(ticks.get(i))+'</span>':'')+'</button>';
+  }).join('');
+  graph.innerHTML='<div class="history-axis" aria-hidden="true">'+levels.map(n=>'<span>'+n*step+'%</span>').join('')+'</div>'+
+    '<div class="history-scroll"><div class="history-plot">'+
+    '<div class="history-lines" aria-hidden="true">'+levels.map(()=>'<i></i>').join('')+'</div>'+
+    '<div class="history-bars" role="group" aria-label="逐次额度，左右方向键切换记录">'+columns+'</div></div></div>';
+  table.querySelector('tbody').innerHTML=rows.slice().reverse().map(h=>
+    '<tr><td>'+dt(h.ts)+(h.rollover?' <small>新一轮</small>':'')+'</td><td>'+percent(h.used)+'</td><td>'+percent(100-h.used)+'</td><td>'+dt(h.reset)+'</td><td>'+sourceLabel(h.source)+'</td></tr>').join('');
+  const scroll=graph.querySelector('.history-scroll');
+  const plot=scroll.querySelector('.history-plot');
+  const bars=Array.from(graph.querySelectorAll('.history-bar'));
+  let selected=rows.findIndex(h=>h.ts===restore.selected),active=-1;
+  if(selected<0)selected=end;
+  // Keep ticks whole when the graph scrolls. Pin the value inside the viewport
+  // only while its column is visible, so it never points at a different bar.
+  const labels=plot.querySelectorAll('.history-tick,.history-reset b');
+  function placeLabels(){
+    const box=scroll.getBoundingClientRect();
+    const tag=bars[active].querySelector('.history-value');
+    const rect=bars[active].getBoundingClientRect();
+    const x=(rect.left+rect.right)/2;
+    const width=tag.offsetWidth;
+    const shift=Math.max(box.left,Math.min(x-width/2,box.right-width))-x;
+    const inside=Array.from(labels,node=>{
+      const r=node.getBoundingClientRect();
+      return r.left>=box.left-0.5 && r.right<=box.right+0.5;
+    });
+    labels.forEach((node,i)=>node.style.visibility=inside[i]?'visible':'hidden');
+    tag.style.visibility=rect.right>box.left && rect.left<box.right?'visible':'hidden';
+    tag.style.transform='translateX('+shift+'px)';
+  }
+  function show(i){
+    if(i===active)return;
+    if(active>=0)bars[active].classList.remove('active');
+    bars[i].classList.add('active');
+    active=i;
+    const h=rows[i];
+    placeLabels();
+    readout.innerHTML='<span>'+dt(h.ts)+'</span><span>已用 <strong>'+percent(h.used)+'</strong></span>'+
+      '<span>剩余 <strong>'+percent(100-h.used)+'</strong></span><span class="history-delta">'+historyDelta(h,rows[i-1])+'</span>'+
+      '<span class="sub">预计重置 '+dt(h.reset)+'</span>';
+  }
+  function select(i){
+    bars[selected].tabIndex=-1;
+    selected=i;
+    bars[i].tabIndex=0;
+    show(i);
+  }
+  bars.forEach((bar,i)=>{
+    bar.onpointerenter=e=>{if(e.pointerType==='mouse')show(i);};
+    bar.onfocus=bar.onclick=()=>select(i);
+    bar.onkeydown=e=>{
+      const next={ArrowLeft:i-1,ArrowRight:i+1,Home:0,End:end}[e.key];
+      if(!num(next))return;
+      e.preventDefault();
+      bars[Math.max(0,Math.min(end,next))].focus();
+    };
+  });
+  scroll.onpointerleave=()=>show(selected);
+  let followLatest=restore.left==null;
+  function fit(){
+    const minWidth=parseFloat(getComputedStyle(plot).getPropertyValue('--column-width'));
+    const slots=Math.max(1,Math.floor(scroll.clientWidth/minWidth));
+    plot.style.width=Math.max(100,rows.length/slots*100)+'%';
+    if(followLatest)scroll.scrollLeft=scroll.scrollWidth;
+  }
+  fit();
+  if(!followLatest)scroll.scrollLeft=restore.left;
+  select(selected);
+  scroll.onscroll=()=>{
+    followLatest=scroll.scrollWidth-scroll.scrollLeft-scroll.clientWidth<2;
+    placeLabels();
+  };
+  new ResizeObserver((entries,observer)=>{
+    if(!scroll.isConnected)return observer.disconnect();
+    fit();
+    placeLabels();
+  }).observe(scroll);
+  if(restore.focus)bars[selected].focus({preventScroll:true});
+}
+
+function historyPosition() {
+  const scroller=root.querySelector('.history-scroll');
+  if(!scroller)return {};
+  const bar=scroller.querySelector('[tabindex="0"]');
+  const focus=bar===document.activeElement;
+  const atEnd=scroller.scrollLeft+scroller.clientWidth>=scroller.scrollWidth-2;
+  return {range:root.querySelector('[data-range][aria-pressed="true"]').dataset.range,
+    selected:focus||bar.nextElementSibling?Number(bar.dataset.ts):null,focus,
+    left:atEnd?null:scroller.scrollLeft,open:root.querySelector('.history-table').open};
 }
 function deviceRow(dev,canManage) {
   const current=state.data.current_device_id===dev.id;
@@ -347,6 +506,7 @@ function devices() {
 function render() {
   if(!state.user||!state.data)return;
   const d=state.data,page=state.page;
+  const previous=page==='history'?historyPosition():null;
   el('account').innerHTML='<span class="account-name">'+esc(state.user.name)+'</span><button class="btn ghost" data-action="logout">退出</button>';
   let content='',head=names[page];
   if(page==='overview') {content=overview();head='本轮用量';}
@@ -356,6 +516,10 @@ function render() {
   const snapshot=d.cycle;
   const updated=page==='overview'&&snapshot?'<span class="sub">'+sourceLabel(snapshot.source)+' · '+dt(snapshot.observed)+' 更新</span>':'';
   root.innerHTML='<div class="pagehead between"><h1>'+head+'</h1><div class="sync row">'+updated+'<button class="iconbtn" data-action="refresh" aria-label="刷新用量" title="刷新用量">'+icon('refresh')+'</button></div></div>'+content;
+  if(previous && d.history.length){
+    drawHistory(root.querySelector('.history-chart'),previous);
+    root.querySelector('.history-table').open=!!previous.open;
+  }
   if(page==='overview' && state.pinnedMember)showMember(state.pinnedMember);
 }
 function dialogHtml(title,body) {
