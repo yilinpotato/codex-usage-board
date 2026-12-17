@@ -762,7 +762,7 @@ def distribution(minutes, current):
                   first_observed=first['ts'],source=latest['source'],attribution=attribution)
     return window, stats
 
-def recent_changes(minutes, weights=None):
+def recent_changes(minutes, weights=None, half_hour=False):
     if minutes is None:
         return []
     # Avoid building a window-function result for a multi-year history on every render.
@@ -778,9 +778,19 @@ def recent_changes(minutes, weights=None):
     for row in reversed(list(best.values())):
         if prev is not None and row['reset'] < prev['reset']-120:
             continue
-        if prev is None or abs(row['reset']-prev['reset'])>120 or row['used']!=prev['used']:
+        if half_hour:
+            slot = row['ts']//1800*1800
+            point = dict(ts=row['ts'],slot=slot,window_minutes=minutes,used=row['used'],
+                         reset=row['reset'],source=row['source'],share_end=slot+1800)
+            if group and group[-1]['slot']==slot:
+                prior=group.pop()
+                point['varied']=prior.get('varied',False) or prior['used']!=row['used']
+            group.append(point)
+        elif prev is None or abs(row['reset']-prev['reset'])>120 or row['used']!=prev['used']:
             group.append(dict(ts=row['ts'],window_minutes=minutes,used=row['used'],reset=row['reset'],source=row['source']))
         prev=row
+    if half_hour and group:
+        group[-1]['share_end']=group[-1]['ts']+1
     return history_shares(db(),group,weights or {})
 
 def selected_cycle(results):
@@ -867,7 +877,8 @@ def dashboard():
     return jsonify(now=current,user=public_user(g.user),current_device_id=g.user['device_id'],
                    cycle=window,pending_reset=pending_reset,
                    windows={k:v[0] for k,v in results.items()},members=list(users.values()),
-                   history=recent_changes(latest_window['minutes'],latest_window['attribution']['weights'])
+                   history=recent_changes(latest_window['minutes'],latest_window['attribution']['weights'],
+                                          half_hour=request.args.get('interval')=='30')
                            if latest_window else [])
 
 def main():

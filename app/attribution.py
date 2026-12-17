@@ -98,20 +98,25 @@ def history_shares(db, points, weights):
     if not points:
         return []
     # Keep a predecessor for the first visible point when history is truncated.
-    visible = points[-200:]
-    previous = points[-201] if len(points)>200 else None
+    limit = 672 if 'slot' in points[0] else 200
+    visible = points[-limit:]
+    previous = points[-limit-1] if len(points)>limit else None
     spans = []
     for point in visible:
         cutoff = point['reset'] - point['window_minutes']*60
         same = previous and abs(point['reset']-previous['reset'])<=120
-        if same:
+        if 'slot' in point:
+            lower = point['slot']
+            if not same and cutoff<=point['ts']:
+                lower=max(lower,cutoff)
+        elif same:
             lower = previous['ts']+1
         else:
             # Include requests at the reset second but never revisit a previous column.
             if previous and abs(previous['reset']-cutoff)<=120 and previous['reset']<=point['ts']:
                 cutoff = previous['reset']
             lower = max(cutoff,previous['ts']+1 if previous else 0)
-        point['share_start'] = previous['ts'] if same else (lower if lower<=point['ts'] else None)
+        point['share_start'] = previous['ts'] if same and 'slot' not in point else (lower if lower<=point['ts'] else None)
         point['shares'] = []
         spans.append(lower)
         previous = point
@@ -123,7 +128,8 @@ def history_shares(db, points, weights):
     for point,lower in zip(visible,spans):
         members = {}
         estimated = 0
-        while event is not None and event['ts']<=point['ts']:
+        end = point.get('share_end',point['ts']+1)
+        while event is not None and event['ts']<end:
             if event['ts']>=lower and event['tokens']>0:
                 member = members.setdefault(event['user_id'],dict(id=event['user_id'],name=event['name'],
                                                                   tokens=0,share=0.0))

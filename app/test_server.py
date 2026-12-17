@@ -78,6 +78,20 @@ class UsageServiceTest(unittest.TestCase):
         self.assertEqual(details()['collector_version'],4)
         self.assertEqual(details()['periods']['all'],12)
 
+    def test_half_hour_balances_and_nonoverlapping_pies(self):
+        start=self.t//1800*1800-7200
+        end=self.t+900
+        samples=[dict(self.snap(start+offset,end,used),source='live') for offset,used in
+                 [(0,10),(600,12),(1800,12),(5400,16)]]
+        usage=[self.use(str(i),start+i,tokens) for i,tokens in
+               [(0,4),(1799,6),(1800,12),(3600,80),(5400,14)]]
+        self.assertEqual(self.sync(self.admin_device,usage,samples).status_code,200)
+        points=self.admin.get('/api/dashboard?interval=30').json['history'][::-1]
+        self.assertEqual([p['slot']-start for p in points],[0,1800,5400])
+        self.assertEqual([p['used'] for p in points],[12,12,16])
+        self.assertEqual([p['shares'][0]['tokens'] for p in points],[10,12,14])
+        self.assertTrue(points[0]['varied'])
+
     def test_history_members_weighted_within_each_change_across_devices(self):
         a=self.admin_device
         b=self.device(self.user,'first')

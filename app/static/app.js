@@ -165,7 +165,7 @@ async function pollBrowserLogin(flow) {
 }
 async function refresh() {
   const generation=state.sessionId, id=++state.requestId;
-  const data=await api('dashboard');
+  const data=await api('dashboard?interval=30');
   if(generation!==state.sessionId || id!==state.requestId) return;
   state.data=data;state.user=data.user;state.loadedAt=Date.now();render();
 }
@@ -291,7 +291,7 @@ function historyView() {
   if(!state.data.history.length)return '<p class="empty">暂无额度记录。</p>';
   return '<figure class="history-chart" aria-labelledby="history-title">'+
     '<figcaption class="between wrap"><div class="row wrap"><h2 id="history-title">剩余额度</h2>'+
-    '<span class="sub">每次变化一柱 · 北京时间</span></div>'+
+    '<span class="sub">每 30 分钟一柱 · 北京时间</span></div>'+
     '<div class="history-range" role="group" aria-label="记录范围">'+
     '<button type="button" data-range="all">全部记录</button><button type="button" data-range="latest">最近一轮</button></div></figcaption>'+
     '<div class="history-graph"></div><div class="history-readout"></div>'+
@@ -300,7 +300,7 @@ function historyView() {
 
 function historyPie(h) {
   const shares=(h.shares||[]).filter(m=>num(m.share) && m.share>0 && m.share<=1);
-  const start=dt(h.share_start),end=dt(h.ts);
+  const start=dt(h.share_start),end=dt(h.share_end===h.ts+1?h.ts:h.share_end||h.ts);
   const period=h.share_start?start+' – '+(start.slice(0,5)===end.slice(0,5)?end.slice(6):end):end;
   const header='<strong>本段消耗占比 · 估算</strong><div class="history-period">'+period+'</div>';
   if(!shares.length)return header+'<p class="sub">这段时间没有可归属用量</p>';
@@ -332,23 +332,38 @@ function historyDelta(h,prev) {
   return change===0?'与上次持平':(change>0?'+':'−')+Math.abs(change).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 个百分点';
 }
 
-function historyTicks(rows) {
-  // The API sends changes, not uniformly spaced samples. Label the first
-  // change each day and fill long gaps with times without crowding the axis.
-  const stamps=rows.map(h=>dt(h.ts).split(' '));
-  const ticks=new Map(),last=rows.length-1;
-  const sameDay=stamps[0][0]===stamps[last][0];
-  const add=(i,label)=>{
-    if([...ticks.keys()].every(j=>Math.abs(j-i)>=3))ticks.set(i,label);
-  };
-  add(0,stamps[0][sameDay?1:0]);
-  const lastDay=stamps.findIndex(([d])=>d===stamps[last][0]);
-  if(last>0)add(last,stamps[last][sameDay||last-lastDay>=3?1:0]);
-  stamps.forEach(([date],i)=>{
-    if(i && date!==stamps[i-1][0])add(i,date);
-  });
-  for(let i=4;i<last;i+=4)add(i,stamps[i][1]);
-  return ticks;
+function historySlots(points) {
+  const rows=[];
+  for(let i=0;i<points.length;){
+    const first=points[i],prev=points[i-1];
+    const missing=prev?(first.slot-prev.slot)/1800-1:0;
+    if(missing>0)first.gap={count:missing,missing:true,start:prev.slot+1800,end:first.slot};
+    rows.push(first);
+    let j=i;
+    while(j+1<points.length){
+      const next=points[j+1];
+      if(next.rollover || next.varied || next.used!==first.used || next.slot!==points[j].slot+1800)break;
+      j++;
+    }
+    if(j-i>=3){
+      const last=points[j];
+      last.gap={count:j-i,missing:false,start:first.slot,end:last.slot};
+      rows.push(last);
+    }else rows.push(...points.slice(i+1,j+1));
+    i=j+1;
+  }
+  return rows;
+}
+
+function historyGap(gap,tick) {
+  if(!gap)return '';
+  const duration=gap.count/2+' 小时';
+  const label=gap.missing?'无记录':'未变';
+  const title=dt(gap.start)+' – '+dt(gap.end)+' · '+label+' '+duration;
+  if(gap.missing && gap.count<=2)
+    return Array.from({length:gap.count},(_,i)=>
+      '<span class="history-hole" title="'+title+'">—'+tick(gap.start+i*1800)+'</span>').join('');
+  return '<span class="history-gap" title="'+title+'"><span>'+label+'<br>'+duration+'</span></span>';
 }
 
 function drawHistory(chart,restore={}) {
@@ -361,8 +376,19 @@ function drawHistory(chart,restore={}) {
     return {...h,remaining:100-h.used,rollover};
   });
   const recent=restore.range==='latest';
-  const rows=recent?all.slice(latest):all;
-  const end=rows.length-1,ticks=historyTicks(rows);
+  const rows=historySlots(recent?all.slice(latest):all);
+  const gapWidth=rows.reduce((n,h)=>n+(h.gap && (!h.gap.missing || h.gap.count>2)?64:0),0);
+  const slots=rows.reduce((n,h)=>n+1+(h.gap?.missing && h.gap.count<=2?h.gap.count:0),0);
+  const end=rows.length-1;
+  // Every four half-hour slots, restarting only at an explicitly marked break.
+  let tickStart=rows[0].slot,lastDate='';
+  function tick(slot){
+    if((slot-tickStart)%7200)return '';
+    const [date,time]=dt(slot).split(' ');
+    const text=time+(date===lastDate?'':'<br>'+date);
+    lastDate=date;
+    return '<span class="history-tick" aria-hidden="true">'+text+'</span>';
+  }
   const graph=chart.querySelector('.history-graph');
   const readout=chart.querySelector('.history-readout');
   const tip=chart.querySelector('.history-popover');
@@ -379,15 +405,19 @@ function drawHistory(chart,restore={}) {
   const columns=rows.map((h,i)=>{
     const delta=historyDelta(h,rows[i-1]);
     const label=dt(h.ts)+'，剩余 '+percent(h.remaining)+'，已用 '+percent(h.used)+'，'+delta+'，预计重置 '+dt(h.reset);
-    const past=!recent && i<latest;
+    const past=h.ts<all[latest].ts;
     const mark=h.rollover && i>0;
     const showLabel=mark && i-lastMark>=3;
     if(showLabel)lastMark=i;
-    return '<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
+    if(h.gap && (!h.gap.missing || h.gap.count>2)){
+      tickStart=h.slot;
+      lastDate='';
+    }
+    return historyGap(h.gap,tick)+'<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
       (mark?'<span aria-hidden="true" class="history-reset">'+(showLabel?'<b>重置</b>':'')+'</span>':'')+
       '<span class="history-fill" aria-hidden="true"></span>'+
       '<span class="history-value" aria-hidden="true">'+percent(h.remaining)+'</span>'+
-      (ticks.has(i)?'<span class="history-tick" aria-hidden="true">'+esc(ticks.get(i))+'</span>':'')+'</button>';
+      tick(h.slot)+'</button>';
   }).join('');
   graph.innerHTML='<div class="history-axis" aria-hidden="true">'+levels.map(n=>'<span>'+n+'%</span>').join('')+'</div>'+
     '<div class="history-scroll"><div class="history-plot">'+
@@ -467,6 +497,7 @@ function drawHistory(chart,restore={}) {
       bars[Math.max(0,Math.min(end,next))].focus();
     };
   });
+  scroll.onpointerover=e=>{if(e.target.closest('.history-gap,.history-hole'))show(selected);};
   scroll.onpointerleave=e=>{
     if(e.pointerType==='mouse' && !tip.contains(e.relatedTarget))show(selected);
   };
@@ -476,8 +507,7 @@ function drawHistory(chart,restore={}) {
   let followLatest=restore.left==null;
   function fit(){
     const minWidth=parseFloat(getComputedStyle(plot).getPropertyValue('--column-width'));
-    const slots=Math.max(1,Math.floor(scroll.clientWidth/minWidth));
-    plot.style.width=Math.max(100,rows.length/slots*100)+'%';
+    plot.style.width=Math.max(scroll.clientWidth,slots*minWidth+gapWidth)+'px';
     if(followLatest)scroll.scrollLeft=scroll.scrollWidth;
   }
   fit();
