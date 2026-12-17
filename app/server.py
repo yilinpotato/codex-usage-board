@@ -253,8 +253,8 @@ def index():
 @app.get('/downloads/<path:filename>')
 def download(filename):
     # Avoid re-opening an extracted v1 directory on Windows during upgrades.
-    names = {'codex-usage-client.zip':'codex-usage-windows-v5.zip',
-             'codex-usage-macos.zip':'codex-usage-macos-v5.zip'}
+    names = {'codex-usage-client.zip':'codex-usage-windows-v6.zip',
+             'codex-usage-macos.zip':'codex-usage-macos-v6.zip'}
     return send_from_directory(ROOT / 'downloads', filename, as_attachment=True,download_name=names.get(filename))
 
 @app.get('/api/me')

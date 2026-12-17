@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 from urllib.parse import urlsplit
@@ -46,51 +45,29 @@ def replace_file(source, destination):
             time.sleep(.05 * 2**attempt)
 
 
-def windows_installer(files):
-    # The downloaded script is self-contained. PowerShell reads the trailing
-    # JSON as data, never interpolating the board URL or download path as code.
-    bootstrap = r"""@echo off
-setlocal DisableDelayedExpansion
-set "CUB_INSTALLER=%~f0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
- "$ErrorActionPreference='Stop'; $status=1;" ^
- "$base=[IO.Path]::GetTempPath(); $dir=Join-Path $base ('CodexUsage-'+[guid]::NewGuid().ToString('N'));" ^
- "$names=@('collector.py','updater.py','server-url.txt','install.ps1');" ^
- "try {" ^
- " $text=[IO.File]::ReadAllText($env:CUB_INSTALLER);" ^
- " $files=ConvertFrom-Json -InputObject (($text -split '(?m)^:CUB_FILES\r?\n',2)[1]);" ^
- " $null=New-Item -ItemType Directory -Path $dir;" ^
- " foreach($name in $names){[IO.File]::WriteAllText((Join-Path $dir $name),$files.$name)};" ^
- " & (Join-Path $dir 'install.ps1') -ShowMenu; $status=$LASTEXITCODE;" ^
- "} catch {Write-Host $_.Exception.Message} finally {" ^
- " foreach($name in $names){[IO.File]::Delete((Join-Path $dir $name))};" ^
- " if([IO.Directory]::Exists($dir)){[IO.Directory]::Delete($dir)}" ^
- "}; exit $status"
-set "status=%errorlevel%"
-pause
-exit /b %status%
-:CUB_FILES
-"""
-    payload = {name: data.decode("utf-8") for name, data in files.items()}
-    return (bootstrap.replace("\n", "\r\n") + json.dumps(payload, ensure_ascii=False) + "\r\n").encode()
-
-
-def mac_installer(archive, files):
-    # Text literals are shell-quoted, including any special characters in the URL.
-    script = """#!/bin/bash
-set -euo pipefail
-umask 077
-stage="$(mktemp -d "${TMPDIR:-/tmp}/CodexUsage.XXXXXXXX")"
-trap 'rm -rf "$stage"' EXIT
-"""
-    for name, data in files.items():
-        value = shlex.quote(data.decode("utf-8").replace("\r\n", "\n"))
-        script += f"""printf '%s' {value} > "$stage/{name}"\n"""
-    script += '/bin/bash "$stage/install.sh" "$@"\n'
-    info = ZipInfo("安装同步.command")
+def zip_member(archive, name, data, *, executable=False):
+    info = ZipInfo(name)
     info.create_system = 3
-    info.external_attr = (S_IFREG | 0o755) << 16
-    archive.writestr(info, script.encode(), compress_type=ZIP_DEFLATED)
+    info.external_attr = (S_IFREG | (0o755 if executable else 0o644)) << 16
+    archive.writestr(info, data, compress_type=ZIP_DEFLATED)
+
+
+def launchers(archive, folder, *, windows):
+    # The repository launchers call a sibling installer. In the ZIP only
+    # its relative path changes. No executable payload, URL or user data is embedded.
+    suffix, target = (".cmd", "%~dp0install.ps1") if windows else (".command", "$here/install.sh")
+    packaged = "%~dp0src\\install.ps1" if windows else "$here/src/install.sh"
+    for name in ("安装同步", "关闭同步"):
+        filename = name + suffix
+        wrapper = (folder / filename).read_text(encoding="utf-8-sig")
+        if wrapper.count(target) != 1:
+            raise ValueError(f"{filename} 未指向安装程序")
+        wrapper = wrapper.replace(target, packaged)
+        if windows:
+            wrapper = wrapper.replace("\n", "\r\n")
+        zip_member(archive, filename, wrapper.encode(), executable=not windows)
+    readme = (folder / "使用说明.md").read_bytes().replace(b"\r\n", b"\n")
+    zip_member(archive, "README.md", readme)
 
 
 def package(client, destination, url, platform="windows", *, sources=None):
@@ -110,14 +87,16 @@ def package(client, destination, url, platform="windows", *, sources=None):
             if platform == "windows":
                 installer = (client / "install.ps1").read_text(encoding="utf-8-sig")
                 files["install.ps1"] = installer.replace("\n", "\r\n").encode("utf-8-sig")
-                archive.writestr("安装同步.cmd", windows_installer(files))
+                launchers(archive, client, windows=True)
             elif platform == "macos":
                 folder = client / "macos"
                 for name in ("mac_setup.py", "install.sh", "run.sh"):
-                    files[name] = (folder / name).read_bytes()
-                mac_installer(archive, files)
+                    files[name] = (folder / name).read_bytes().replace(b"\r\n", b"\n")
+                launchers(archive, folder, windows=False)
             else:
                 raise ValueError(f"未知客户端平台 {platform}")
+            for name, data in files.items():
+                zip_member(archive, "src/" + name, data)
         temporary.chmod(0o644)
         replace_file(temporary, destination)
     finally:

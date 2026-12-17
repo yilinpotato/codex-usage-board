@@ -5,6 +5,13 @@ umask 077
 [[ "$(id -u)" != 0 ]] || { echo '请用自己的 Mac 账户运行，无需 sudo。' >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$HOME/Library/Application Support/CodexUsageSync"
+if [[ "${1:-}" == --stop ]]; then
+    if [[ ! -f "$root/run.sh" ]]; then
+        echo '本机没有已安装的采集器。'
+        exit 0
+    fi
+    exec /bin/bash "$root/run.sh" stop
+fi
 if [[ $# == 0 && -t 0 && -f "$HOME/.local/share/CodexUsageSync/device.json" && -f "$root/mac_setup.py" && -f "$root/run.sh" ]]; then
     plist="$HOME/Library/LaunchAgents/io.github.codex-usage-board.sync.plist"
     if [[ -f "$plist" ]]; then

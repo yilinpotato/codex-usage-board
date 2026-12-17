@@ -171,7 +171,7 @@ def install(source, server, codex_home):
     if scope.returncode:
         print("共用账号尚未确认。管理员可登录共用账号后再次运行安装。")
     configure_agent()
-    print("每 15 分钟同步一次。再次打开「安装同步」，选 2 打开看板，选 5 暂停，选 6 卸载。")
+    print("每 15 分钟同步一次。双击「关闭同步」可暂停。打开「安装同步」，选 2 打开看板，选 6 卸载。")
 
 
 def stop():

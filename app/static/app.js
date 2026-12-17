@@ -53,8 +53,8 @@ function signedOut() {
   modal.close();el('account').replaceChildren();renderLogin();
 }
 const clients=[
-  {os:'Windows',zip:'./downloads/codex-usage-client.zip?v=5'},
-  {os:'macOS',zip:'./downloads/codex-usage-macos.zip?v=5'},
+  {os:'Windows',zip:'./downloads/codex-usage-client.zip?v=6'},
+  {os:'macOS',zip:'./downloads/codex-usage-macos.zip?v=6'},
 ];
 const platform=navigator.platform||'';
 const help={
@@ -543,7 +543,7 @@ function devices() {
   return '<section class="devicecard device-actions"><div class="actionrow">'+
     '<button class="btn primary" data-action="pair">'+icon('pair')+'添加我的设备</button>'+
     (admin?'<button class="btn" data-action="invite">邀请新成员</button>':'')+'</div>'+
-    '<p class="sub">只看用量可用登录链接。要同步这台电脑的用量，解压后双击「安装同步」。已绑定的电脑无需再次配对。</p>'+
+    '<p class="sub">只看用量可用登录链接。同步用量请完整解压，双击「安装同步」。双击「关闭同步」可暂停，绑定会保留。</p>'+
     '<div class="actionrow">'+downloadLinks()+'<button class="textbtn" data-action="manage-sync">暂停或卸载同步</button></div></section>'+
     '<div class="sectionhead"><h2>成员设备</h2></div>'+groups;
 }
@@ -601,7 +601,7 @@ function editDevice(id,action) {
     return;
   }
   const browser=device.kind==='browser';
-  const prompt=browser?'移除后，这个浏览器将退出看板。':'撤销后，看板不再接收这台电脑的用量，已上传的记录会保留。本机定时任务仍会运行。只想暂停时，请打开「安装同步」选 5。';
+  const prompt=browser?'移除后，这个浏览器将退出看板。':'撤销后，看板不再接收这台电脑的用量，已上传的记录会保留。本机定时任务仍会运行。只想暂停时，请双击「关闭同步」。';
   dialogHtml(browser?'移除浏览器':'撤销设备密钥','<p class="sub">设备 <b>'+esc(device.name)+'</b> 属于 '+esc(owner.name)+'。'+prompt+'</p>'+
     '<div class="actionrow"><button class="btn" data-action="close">取消</button>'+
     '<button class="btn primary" data-action="confirm-revoke" data-id="'+id+'">'+(browser?'确认移除':'确认撤销')+'</button></div>');
@@ -632,9 +632,9 @@ document.addEventListener('click',async e=>{
     if(act==='close')modal.close();
     if(act==='manage-sync') {
       dialogHtml('暂停或卸载同步',
-        '<p class="sub">在要停用的电脑上双击「安装同步」。没有以下选项时，下载并解压新版即可。</p>'+
-        '<div class="form"><p><b>5　暂停同步</b><br>保留绑定，选 1 恢复。</p>'+
-        '<p><b>6　卸载</b><br>确认后清除本机绑定和未上传记录，保留看板历史。</p></div>'+
+        '<p class="sub">在要停用的电脑上完整解压新版，保留 src 文件夹。</p>'+
+        '<div class="form"><p><b>暂停</b><br>双击「关闭同步」即可。绑定会保留，打开「安装同步」选 1 恢复。</p>'+
+        '<p><b>卸载</b><br>打开「安装同步」选 6。确认后清除本机绑定和未上传记录，保留看板历史。</p></div>'+
         '<div class="actionrow">'+downloadLinks()+'</div>');
     }
     if(act==='navigate'){state.page=key;render();}

@@ -4,6 +4,7 @@
     [ValidateRange(0,90)][int]$HistoryDays = 7,
     [switch]$IncludeUnscoped,
     [switch]$ShowMenu,
+    [switch]$PauseSync,
     [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
@@ -270,6 +271,12 @@ function Uninstall-Collector {
 
 $existingTask = Get-CollectorTask
 $installed = $bound -or $existingTask -or (Test-Path -LiteralPath $collector -PathType Leaf)
+if ($PauseSync) {
+    if (-not $installed) { Write-Host '本机没有已安装的采集器。'; exit 0 }
+    Suspend-CollectorSync
+    Write-Host '本机绑定和用量记录已保留。打开「安装同步」选 1 可恢复。'
+    exit 0
+}
 if ($Uninstall) {
     if ($installed -or $PSCommandPath -eq $manager) { Uninstall-Collector }
     else { Write-Host '未检测到本机采集器。' }
@@ -353,4 +360,4 @@ if ($LASTEXITCODE) {
     Write-Host "日志在 $installDir\sync.log"
     exit 1
 }
-Write-Host '同步完成。再次打开「安装同步」，选 2 打开看板，选 5 暂停，选 6 卸载。'
+Write-Host '同步完成。双击「关闭同步」可暂停。打开「安装同步」，选 2 打开看板，选 6 卸载。'

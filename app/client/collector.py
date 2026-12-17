@@ -35,7 +35,7 @@ DATA_DIR = (Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" and os.getenv("L
 SETTINGS = DATA_DIR / "device.json"
 DEFAULT_HOME = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
 WINDOWS = (300, 10080)
-COLLECTOR_VERSION = 5
+COLLECTOR_VERSION = 6
 LOG = logging.getLogger("sync")
 KEYCHAIN_MARKER = "macos-keychain:v1"
 MODEL_SLUG = re.compile(

@@ -10,7 +10,9 @@ cd codex-usage-board
 sudo python3 deploy/install.py --host board.example.com --admin-name '管理员'
 ```
 
-脚本安装依赖、启动服务，用 Nginx 和 Let's Encrypt 配好 HTTPS，再校验网页接口和两个平台的下载包。首次成功时，终端会打印管理员的设备邀请码。打开 `https://board.example.com/codex-usage/`，下载并解压对应系统的采集器。Windows 运行 **安装同步.cmd**，Mac 运行 **安装同步.command**，然后输入这个码。邀请码有效期为 24 小时，请私下保存。
+脚本安装依赖、启动服务，用 Nginx 和 Let's Encrypt 配好 HTTPS，再校验网页接口和两个平台的下载包。首次成功时，终端会打印管理员的设备邀请码。打开 `https://board.example.com/codex-usage/`，下载对应系统的采集器并完整解压。Windows 运行 **安装同步.cmd**，Mac 运行 **安装同步.command**，然后输入这个码。邀请码有效期为 24 小时，请私下保存。
+
+v6 下载包顶层有 **安装同步**、**关闭同步**、`README.md` 和 `src/`。两个入口调用 `src/` 里的脚本，分发时请保留完整目录。双击 **关闭同步** 可直接暂停旧版，保留绑定。打开 **安装同步** 选 **1** 恢复，选 **6** 并确认卸载。
 
 ## 已有 HTTPS 网站
 
@@ -38,7 +40,7 @@ sudo python3 deploy/install.py --host board.example.com --existing-proxy --admin
 
 首次绑定管理员设备前，先在这台电脑上登录要统计的共用 ChatGPT 账号，再按安装提示确认。已有看板升级后沿用之前绑定的账号。
 
-Windows 与 Mac 从 v2 起每 6 小时从本看板的 `downloads/collector-release.json` 检查更新。v1 缺少账号校验字段，可能提示 `Shared-account mismatch`。下载新包并解压到新文件夹，运行一次 **安装同步** 即可沿用原绑定。发布新版时同步更新 `BUNDLED_VERSION`、`COLLECTOR_VERSION` 和下载文件名中的版本号。
+Windows 与 Mac 从 v2 起每 6 小时从本看板的 `downloads/collector-release.json` 检查更新。自动更新只更新采集程序，已解压的入口文件保持原样。v1 缺少账号校验字段，可能提示 `Shared-account mismatch`。下载新包并完整解压到新文件夹，打开 **安装同步** 选 **1** 即可升级并沿用原绑定。发布新版时同步更新 `BUNDLED_VERSION`、`COLLECTOR_VERSION` 和下载文件名中的版本号。
 
 升级后可在 **设备接入** 查看上报的版本。v3 补录历史用量时优先看逐次请求的扣费账号。缺少账号时，只有会话由共用账号创建、同一请求相邻两条记录的用量完全相同、重置时间与共用账号实测值一致，才会标为「估算归属」并计入。信息冲突或不足就跳过。无需手动导入旧表。
 
