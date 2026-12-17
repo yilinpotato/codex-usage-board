@@ -290,7 +290,7 @@ document.addEventListener('keydown',e=>{
 function historyView() {
   if(!state.data.history.length)return '<p class="empty">暂无额度记录。</p>';
   return '<figure class="history-chart" aria-labelledby="history-title">'+
-    '<figcaption class="between wrap"><div class="row wrap"><h2 id="history-title">已用额度</h2>'+
+    '<figcaption class="between wrap"><div class="row wrap"><h2 id="history-title">剩余额度</h2>'+
     '<span class="sub">每次变化一柱 · 北京时间</span></div>'+
     '<div class="history-range" role="group" aria-label="记录范围">'+
     '<button type="button" data-range="all">全部记录</button><button type="button" data-range="latest">最近一轮</button></div></figcaption>'+
@@ -328,7 +328,7 @@ function historyPie(h) {
 function historyDelta(h,prev) {
   if(h.rollover)return '新一轮';
   if(!prev)return '最早记录';
-  const change=h.used-prev.used;
+  const change=h.remaining-prev.remaining;
   return change===0?'与上次持平':(change>0?'+':'−')+Math.abs(change).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 个百分点';
 }
 
@@ -358,13 +358,11 @@ function drawHistory(chart,restore={}) {
     // Match the server's two-minute tolerance for reset timestamp corrections.
     const rollover=i>0 && Math.abs(h.reset-points[i-1].reset)>120;
     if(rollover)latest=i;
-    return {...h,rollover};
+    return {...h,remaining:100-h.used,rollover};
   });
   const recent=restore.range==='latest';
   const rows=recent?all.slice(latest):all;
   const end=rows.length-1,ticks=historyTicks(rows);
-  const peak=Math.max(...rows.map(h=>h.used));
-  const step=[1,2,5,10,15,20].find(n=>peak<=5*n) || 20;
   const graph=chart.querySelector('.history-graph');
   const readout=chart.querySelector('.history-readout');
   const tip=chart.querySelector('.history-popover');
@@ -375,25 +373,26 @@ function drawHistory(chart,restore={}) {
     btn.setAttribute('aria-pressed',String(btn.dataset.range===(recent?'latest':'all')));
     btn.onclick=()=>drawHistory(chart,{range:btn.dataset.range});
   }
-  const levels=[5,4,3,2,1,0];
+  // Keep a fixed scale so the same balance has the same height in both views.
+  const levels=[100,80,60,40,20,0];
   let lastMark=-3;
   const columns=rows.map((h,i)=>{
     const delta=historyDelta(h,rows[i-1]);
-    const label=dt(h.ts)+'，已用 '+percent(h.used)+'，剩余 '+percent(100-h.used)+'，'+delta+'，预计重置 '+dt(h.reset);
+    const label=dt(h.ts)+'，剩余 '+percent(h.remaining)+'，已用 '+percent(h.used)+'，'+delta+'，预计重置 '+dt(h.reset);
     const past=!recent && i<latest;
     const mark=h.rollover && i>0;
     const showLabel=mark && i-lastMark>=3;
     if(showLabel)lastMark=i;
-    return '<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.used*20/step+'%">'+
+    return '<button type="button" class="history-bar'+(past?' past':'')+'" data-ts="'+h.ts+'" tabindex="-1" aria-label="'+esc(label)+'" style="--level:'+h.remaining+'%">'+
       (mark?'<span aria-hidden="true" class="history-reset">'+(showLabel?'<b>重置</b>':'')+'</span>':'')+
       '<span class="history-fill" aria-hidden="true"></span>'+
-      '<span class="history-value" aria-hidden="true">'+percent(h.used)+'</span>'+
+      '<span class="history-value" aria-hidden="true">'+percent(h.remaining)+'</span>'+
       (ticks.has(i)?'<span class="history-tick" aria-hidden="true">'+esc(ticks.get(i))+'</span>':'')+'</button>';
   }).join('');
-  graph.innerHTML='<div class="history-axis" aria-hidden="true">'+levels.map(n=>'<span>'+n*step+'%</span>').join('')+'</div>'+
+  graph.innerHTML='<div class="history-axis" aria-hidden="true">'+levels.map(n=>'<span>'+n+'%</span>').join('')+'</div>'+
     '<div class="history-scroll"><div class="history-plot">'+
     '<div class="history-lines" aria-hidden="true">'+levels.map(()=>'<i></i>').join('')+'</div>'+
-    '<div class="history-bars" role="group" aria-label="逐次额度，左右方向键切换记录">'+columns+'</div></div></div>';
+    '<div class="history-bars" role="group" aria-label="剩余额度，左右方向键切换记录">'+columns+'</div></div></div>';
   const scroll=graph.querySelector('.history-scroll');
   const plot=scroll.querySelector('.history-plot');
   const bars=Array.from(graph.querySelectorAll('.history-bar'));
@@ -442,8 +441,8 @@ function drawHistory(chart,restore={}) {
       bars[i].setAttribute('aria-describedby',tip.id);
     }
     placeLabels();
-    readout.innerHTML='<span>'+dt(h.ts)+'</span><span>已用 <strong>'+percent(h.used)+'</strong></span>'+
-      '<span>剩余 <strong>'+percent(100-h.used)+'</strong></span><span class="history-delta">'+historyDelta(h,rows[i-1])+'</span>'+
+    readout.innerHTML='<span>'+dt(h.ts)+'</span><span>剩余 <strong>'+percent(h.remaining)+'</strong></span>'+
+      '<span>已用 <strong>'+percent(h.used)+'</strong></span><span class="history-delta">'+historyDelta(h,rows[i-1])+'</span>'+
       '<span class="sub">预计重置 '+dt(h.reset)+'</span>';
   }
   function select(i,reveal=true){
